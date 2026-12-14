@@ -693,8 +693,8 @@ export default function Batch() {
   // Hook must be called unconditionally — before any early returns
   usePageMeta({
     title: batchName
-      ? `${batchName} Free Batch | Physics Wallah`
-      : "PW Free Batch | Physics Wallah",
+      ? `${batchName} | Study Batch`
+      : "Study Batch",
     description: batchName
       ? `Watch ${batchName} batch on YOUR STUDY. Access video lectures, DPP quizzes and study materials.`
       : "Watch this study batch on YOUR STUDY. Access lectures, DPP quizzes and study materials.",
@@ -706,8 +706,8 @@ export default function Batch() {
       ]),
       ...(batchName
         ? [courseSchema({
-            name: `${batchName} — Physics Wallah Free Batch`,
-            description: `Free IIT JEE & NEET batch by Physics Wallah with video lectures, DPP quizzes and study material.`,
+            name: `${batchName} — YOUR STUDY`,
+            description: `Study batch on YOUR STUDY with video lectures, DPP quizzes and study material.`,
             url: `/batch/${batchId}`,
           })]
         : []),

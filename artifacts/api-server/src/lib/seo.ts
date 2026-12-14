@@ -41,7 +41,7 @@ export function getRequestOrigin(req: Request): string {
 
 const SITE_URL = resolveConfiguredSiteUrl();
 const SITE_NAME = "YOUR STUDY";
-const DEFAULT_IMAGE = "https://cdn.pw.live/subjects/pwicons/PW.png";
+const DEFAULT_IMAGE = `${SITE_URL}/your-study-logo.png`;
 const TITLE_SUFFIX = "YOUR STUDY";
 
 // ── meta per static route ────────────────────────────────────────────────────

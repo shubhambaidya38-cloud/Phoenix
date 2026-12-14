@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback, useMemo } from "react";
+import { useState, useEffect, useRef, useCallback, useMemo, useDeferredValue } from "react";
 import { Link } from "wouter";
 import { usePageMeta } from "@/hooks/usePageMeta";
 import { useBatches, type Batch } from "@/hooks/usePWApi";
@@ -367,8 +367,9 @@ export default function Home({ mode = "batches" }: { mode?: "batches" | "mybatch
 
   const sourceBatches = mode === "mybatches" ? enrolled : allBatches;
 
+  const deferredQuery = useDeferredValue(query);
   const filtered = useMemo(() => {
-    const q = query.trim().toLowerCase();
+    const q = deferredQuery.trim().toLowerCase();
     const words = q ? q.split(/\s+/).filter(Boolean) : [];
     const filterRule =
       activeFilter !== "All" ? CATEGORY_RULES.find((r) => r.label === activeFilter) : null;
@@ -382,7 +383,7 @@ export default function Home({ mode = "batches" }: { mode?: "batches" | "mybatch
       }
       return true;
     });
-  }, [sourceBatches, query, activeFilter]);
+  }, [sourceBatches, deferredQuery, activeFilter]);
 
   const visibleBatches = filtered.slice(0, visibleCount);
   const hasMore = visibleCount < filtered.length;

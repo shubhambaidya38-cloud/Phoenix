@@ -64,7 +64,7 @@ function getPdfsFromContent(content: any, isDpp: boolean): ExtractedPdf[] {
       let url: string | null = getPdfUrl(att);
       let p = priority;
       if (url) {
-        if (!url.includes('.pdf') && !url.includes('.doc')) {
+        if (!url.includes('.pdf') && !url.includes('.doc') && !url.includes('/api/media/')) {
            p -= 50; // lower priority for suspected bad URLs
         }
       } else {
@@ -163,7 +163,12 @@ function OpenPdfButton({
 
     setLoading(true);
     try {
-      let finalUrl = fallbackUrl && (fallbackUrl.includes('.pdf') || fallbackUrl.includes('.doc') || fallbackUrl.startsWith('http')) ? fallbackUrl : "";
+      const isPlayableDocUrl = (u?: string | null) =>
+        Boolean(u && (u.includes('.pdf') || u.includes('.doc') || u.includes('/api/media/') || u.startsWith('http')));
+      const normalizeDocUrl = (u: string) =>
+        u.startsWith('/') ? `https://web.pwmarco.xyz${u}` : u;
+
+      let finalUrl = isPlayableDocUrl(fallbackUrl) ? normalizeDocUrl(fallbackUrl) : "";
       
       // 1. Lazy on-demand key resolution via /api/GetPdf
       if (!finalUrl) {
@@ -174,8 +179,15 @@ function OpenPdfButton({
           if (res.ok) {
             const json = await res.json();
             const d = json.data;
-            if (d && d.key) {
-              finalUrl = d.fullUrl || ((d.baseUrl || "https://static.pw.live/") + d.key);
+            if (d?.fullUrl) {
+              finalUrl = normalizeDocUrl(String(d.fullUrl));
+            } else if (d?.url) {
+              finalUrl = normalizeDocUrl(String(d.url));
+            } else if (d?.key) {
+              const rawKey = String(d.key);
+              finalUrl = /^https?:\/\//i.test(rawKey) || rawKey.startsWith('/')
+                ? normalizeDocUrl(rawKey)
+                : ((d.baseUrl || "https://static.pw.live/") + rawKey);
             }
           }
         } catch (err) {
@@ -196,7 +208,7 @@ function OpenPdfButton({
               if (!atts) return;
               atts.forEach(att => {
                  const u = getPdfUrl(att);
-                 if (u && (u.includes('.pdf') || u.includes('.doc') || u.startsWith('http'))) urls.push(u);
+                 if (isPlayableDocUrl(u)) urls.push(normalizeDocUrl(u));
               });
             };
             
@@ -215,7 +227,7 @@ function OpenPdfButton({
                }
             }
             if (schedData?.urls) {
-               schedData.urls.forEach((u: any) => { if (u.url) urls.push(u.url); });
+               schedData.urls.forEach((u: any) => { if (u.url) urls.push(normalizeDocUrl(u.url)); });
             }
             
             if (urls[index]) {
@@ -229,7 +241,7 @@ function OpenPdfButton({
         }
       }
       
-      if (finalUrl && (finalUrl.includes('.pdf') || finalUrl.includes('.doc') || finalUrl.startsWith('http'))) {
+      if (isPlayableDocUrl(finalUrl)) {
         addStudyXp(1);
         if (newTab) {
           newTab.location.href = finalUrl;
@@ -240,7 +252,7 @@ function OpenPdfButton({
         if (newTab) newTab.close();
         toast({
           title: "Document Not Found",
-          description: "PW server par iss lecture ki PDF file / key upload nahi ki gayi hai.",
+          description: "Is lecture ki PDF file abhi available nahi hai.",
           variant: "destructive"
         });
       }
@@ -838,7 +850,7 @@ export default function Topic() {
   const topicName = (Array.isArray(topicsData?.data) ? topicsData.data.find(t => t._id === topicId)?.name : undefined) || "Topic";
 
   usePageMeta({
-    title: `${topicName} — ${subjectName} | Free PW Videos & Notes`,
+    title: `${topicName} — ${subjectName} | YOUR STUDY Videos & Notes`,
     description: `Watch ${topicName} video lectures in ${subjectName} (${batchName}) on YOUR STUDY. Open notes and DPP sheets.`,
     canonical: `/batch/${batchId}/subject/${subjectId}/topic/${topicId}`,
     schema: breadcrumbSchema([

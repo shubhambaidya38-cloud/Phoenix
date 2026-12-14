@@ -363,7 +363,7 @@ function BatchScheduleSection({ batchId, batchName, now }: BatchScheduleSectionP
 // ── Page ──────────────────────────────────────────────────────────────────────
 export default function Schedule() {
   usePageMeta({
-    title: "Today's PW Live Class Schedule | Physics Wallah",
+    title: "Today's Live Class Schedule",
     description:
       "Check today's live class schedule on YOUR STUDY. See lecture timings, live and upcoming classes.",
     canonical: "/schedule",

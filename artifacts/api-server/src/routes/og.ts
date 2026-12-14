@@ -1,6 +1,5 @@
 import { Router } from "express";
 import { getRequestOrigin } from "../lib/seo";
-import { getPwApiUrl } from "./proxy";
 
 const ogRouter = Router();
 
@@ -45,7 +44,7 @@ ogRouter.get("/og/img", async (req, res) => {
   try {
     const upstream = await fetch(rawUrl, {
       headers: {
-        "User-Agent": "Mozilla/5.0 (compatible; PWX-OG/1.0)",
+        "User-Agent": "Mozilla/5.0 (compatible; YourStudy-OG/1.0)",
         "Referer": "https://www.pw.live/",
         "Origin": "https://www.pw.live",
       },
@@ -75,14 +74,14 @@ ogRouter.get("/og/batch/:batchId", async (req, res) => {
   const apiOrigin = (process.env["API_PUBLIC_URL"] || reqOrigin).replace(/\/+$/, "");
   const batchUrl = `${frontendOrigin}/batch/${batchId}`;
 
-  let title = "YOUR STUDY — JEE & NEET Video Player";
+  let title = "YOUR STUDY — Video Lectures & Study Material";
   let description = "Watch batches, live classes, notes & DPP quizzes on YOUR STUDY.";
-  let rawImageUrl = "https://cdn.pw.live/subjects/pwicons/PW.png";
+  let rawImageUrl = "";
 
   try {
-    const PW_API = await getPwApiUrl();
-    const r = await fetch(`${PW_API}/v3/batches/${batchId}/details`, {
+    const r = await fetch(`https://api.penpencil.co/v3/batches/${batchId}/details`, {
       headers: { "User-Agent": "Mozilla/5.0 (compatible; YourStudy-OG/1.0)" },
+      signal: AbortSignal.timeout(4000),
     });
     if (r.ok) {
       const json: any = await r.json();
@@ -101,7 +100,9 @@ ogRouter.get("/og/batch/:batchId", async (req, res) => {
     // use defaults
   }
 
-  const proxiedImageUrl = `${apiOrigin}/api/og/img?url=${encodeURIComponent(rawImageUrl)}`;
+  const proxiedImageUrl = rawImageUrl
+    ? `${apiOrigin}/api/og/img?url=${encodeURIComponent(rawImageUrl)}`
+    : `${frontendOrigin}/your-study-logo.png`;
 
   const safeTitle = escapeHtml(title);
   const safeDesc = escapeHtml(description);
