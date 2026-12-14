@@ -1,0 +1,19 @@
+User-agent: *
+Allow: /
+
+# Block API endpoints
+Disallow: /api/
+
+# Block video player routes (dynamic, no SEO value)
+Disallow: /watch
+Disallow: /schedule-watch
+
+# Block duplicate content from query strings
+Disallow: /*?*fromMix=
+Disallow: /*?*_k=
+
+# Crawl-delay for polite bots
+Crawl-delay: 2
+
+# Sitemap
+Sitemap: https://pwxstudy.site/sitemap.xml

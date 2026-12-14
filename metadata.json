@@ -1,0 +1,6 @@
+{
+  "name": "PWX — PW Free Batches",
+  "description": "Access all Physics Wallah (PW) free batches for IIT JEE, NEET & Foundation. Watch free video lectures, DPP quizzes and study materials.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

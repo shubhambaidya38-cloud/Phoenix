@@ -1,0 +1,26 @@
+{
+  "name": "pwx-workspace",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "workspaces": [
+    "artifacts/api-server",
+    "artifacts/pw-clone",
+    "lib/api-client-react",
+    "lib/api-zod",
+    "lib/db"
+  ],
+  "scripts": {
+    "dev": "tsx watch artifacts/api-server/src/index.ts",
+    "build": "tsc --build && npm run build --workspace=@workspace/pw-clone && npm run build --workspace=@workspace/api-server",
+    "start": "NODE_ENV=production node --enable-source-maps artifacts/api-server/dist/index.mjs",
+    "lint": "tsc --build && npm run typecheck --workspace=@workspace/pw-clone && npm run typecheck --workspace=@workspace/api-server",
+    "typecheck:libs": "tsc --build",
+    "typecheck": "npm run typecheck:libs && npm run typecheck --workspace=@workspace/pw-clone && npm run typecheck --workspace=@workspace/api-server"
+  },
+  "devDependencies": {
+    "tsx": "^4.21.0",
+    "typescript": "~5.9.3"
+  }
+}

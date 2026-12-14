@@ -1,0 +1,45 @@
+{
+  "name": "YOUR STUDY",
+  "short_name": "YOUR STUDY",
+  "description": "Explore study batches, video lectures, and notes in one focused learning space.",
+  "start_url": "/pw",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#09090d",
+  "theme_color": "#ff4da6",
+  "orientation": "any",
+  "categories": ["education"],
+  "icons": [
+    {
+      "src": "/icon-192.png",
+      "sizes": "192x192",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icon-maskable.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
+    }
+  ],
+  "screenshots": [],
+  "shortcuts": [
+    {
+      "name": "Browse Batches",
+      "url": "/pw",
+      "description": "Explore all available batches"
+    },
+    {
+      "name": "My Batches",
+      "url": "/my-batches",
+      "description": "View your enrolled batches"
+    }
+  ]
+}
