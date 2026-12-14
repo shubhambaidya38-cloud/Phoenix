@@ -4,7 +4,13 @@ import cookieParser from "cookie-parser";
 import pinoHttp from "pino-http";
 import fs from "node:fs";
 import path from "path";
+import { fileURLToPath } from "node:url";
 import router, { publicRootRouter } from "./routes";
+
+const currentDir =
+  typeof __dirname !== "undefined"
+    ? __dirname
+    : path.dirname(fileURLToPath(import.meta.url));
 import { logger } from "./lib/logger";
 import { ensureTables } from "./lib/migrate";
 import { createSsrMiddleware, getRequestOrigin, getSitemapXml } from "./lib/seo";
@@ -151,7 +157,7 @@ export async function mountFrontend(serverApp: Express) {
   if (process.env.VERCEL) return;
   if (process.env.NODE_ENV === "production") {
     const frontendDist = path.resolve(
-      import.meta.dirname,
+      currentDir,
       "../../pw-clone/dist/public",
     );
 
@@ -175,7 +181,7 @@ export async function mountFrontend(serverApp: Express) {
   }
 
   // Development: serve pw-clone Vite frontend on the same port (3000) via Vite middleware
-  const frontendRoot = path.resolve(import.meta.dirname, "../../pw-clone");
+  const frontendRoot = path.resolve(currentDir, "../../pw-clone");
   if (fs.existsSync(path.join(frontendRoot, "index.html"))) {
     const { pathToFileURL } = await import("node:url");
     const localVitePath = path.join(frontendRoot, "node_modules/vite/dist/node/index.js");

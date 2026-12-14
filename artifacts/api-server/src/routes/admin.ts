@@ -668,7 +668,7 @@ router.post("/admin/login", async (req, res) => {
     }
 
     if (result.kind === "success") {
-      setAdminSessionCookie(res, result.sid);
+      setAdminSessionCookie(res, result.sid, req);
       res.json({
         ok: true,
         email: result.email,
@@ -708,10 +708,10 @@ router.post("/admin/logout", async (req, res) => {
   try {
     const sid = extractSessionCookie(req);
     await revokeAdminSession(sid);
-    clearAdminSessionCookie(res);
+    clearAdminSessionCookie(res, req);
     res.json({ ok: true });
   } catch {
-    clearAdminSessionCookie(res);
+    clearAdminSessionCookie(res, req);
     res.json({ ok: true });
   }
 });

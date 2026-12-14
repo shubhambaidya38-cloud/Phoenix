@@ -17,13 +17,17 @@ interface CacheEntry {
 }
 const cache = new Map<string, CacheEntry>();
 
+const currentDir =
+  typeof __dirname !== "undefined"
+    ? __dirname
+    : path.dirname(fileURLToPath(import.meta.url));
+
 let cachedScriptCode = "";
 function getScriptCode(): string {
   if (cachedScriptCode) return cachedScriptCode;
   try {
     const candidates = [
-      fileURLToPath(new URL("./video-script.js", import.meta.url)),
-      path.resolve(import.meta.dirname, "video-script.js"),
+      path.resolve(currentDir, "video-script.js"),
       path.resolve(process.cwd(), "artifacts/api-server/src/lib/video-script.js"),
       path.resolve(process.cwd(), "src/lib/video-script.js"),
       "/tmp/video-script.js",

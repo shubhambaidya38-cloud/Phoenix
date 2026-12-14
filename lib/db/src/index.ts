@@ -5,36 +5,16 @@ import { createFallbackDb, createFallbackPool } from "./localFallback";
 
 const { Pool } = pg;
 
-async function isPostgresReachable(connectionString?: string): Promise<boolean> {
-  if (!connectionString) return false;
-  const testPool = new Pool({
-    connectionString,
-    connectionTimeoutMillis: 1500,
-    ssl:
-      connectionString.includes("localhost") || connectionString.includes("127.0.0.1")
-        ? false
-        : { rejectUnauthorized: false },
-  });
-  try {
-    const client = await testPool.connect();
-    client.release();
-    await testPool.end();
-    return true;
-  } catch {
-    await testPool.end().catch(() => undefined);
-    return false;
-  }
-}
-
-const databaseUrl = process.env.DATABASE_URL;
-const pgReady = await isPostgresReachable(databaseUrl);
+const databaseUrl = process.env.DATABASE_URL?.trim();
 
 let poolInstance: any;
 let dbInstance: any;
 
-if (pgReady && databaseUrl) {
+if (databaseUrl) {
   poolInstance = new Pool({
     connectionString: databaseUrl,
+    max: process.env.VERCEL ? 5 : 10,
+    connectionTimeoutMillis: 5000,
     ssl:
       databaseUrl.includes("localhost") || databaseUrl.includes("127.0.0.1")
         ? false

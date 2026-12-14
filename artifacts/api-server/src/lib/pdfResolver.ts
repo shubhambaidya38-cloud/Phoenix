@@ -1,7 +1,13 @@
 import fs from "fs";
 import path from "path";
+import { fileURLToPath } from "node:url";
 import { db, siteSettingsTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
+
+const currentDir =
+  typeof __dirname !== "undefined"
+    ? __dirname
+    : path.dirname(fileURLToPath(import.meta.url));
 
 import seedCacheJson from "./seedNotesCache.json";
 
@@ -69,7 +75,7 @@ const memoryCache = new Map<string, ResolvedPdf>();
 // Cache file setup (use writable /tmp directory on Vercel serverless)
 const CACHE_DIR = process.env.VERCEL
   ? "/tmp/pwx-data"
-  : path.resolve(import.meta.dirname, "../../data");
+  : path.resolve(currentDir, "../../data");
 const CACHE_FILE = path.join(CACHE_DIR, "resolved_notes_cache.json");
 
 // Helper to save cache to disk
@@ -133,7 +139,7 @@ function loadCache() {
 
   // 3. Also check if external REATEST seed data exists in parent directory
   try {
-    const seedPath = path.resolve(import.meta.dirname, "../../../../REATEST/all_notes_resolved.json");
+    const seedPath = path.resolve(currentDir, "../../../../REATEST/all_notes_resolved.json");
     if (fs.existsSync(seedPath)) {
       const rawSeed = fs.readFileSync(seedPath, "utf-8");
       const seedItems = JSON.parse(rawSeed);

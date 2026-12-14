@@ -385,19 +385,30 @@ export function extractSessionCookie(req: Request): string | undefined {
   return undefined;
 }
 
-export function setAdminSessionCookie(res: Response, sid: string): void {
-  const maxAgeSec = Math.floor(ADMIN_SESSION_TTL_MS / 1000);
-  res.append(
-    "Set-Cookie",
-    `${ADMIN_SESSION_COOKIE}=${encodeURIComponent(sid)}; Path=/api; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`,
-  );
+function isHttpsAdminRequest(req?: Request): boolean {
+  if (!req) return true;
+  if (req.secure) return true;
+  const proto = String(req.headers["x-forwarded-proto"] || "").toLowerCase();
+  if (proto.split(",")[0]?.trim() === "https") return true;
+  if (String(req.headers["x-forwarded-ssl"] || "").toLowerCase() === "on") return true;
+  const originOrRef = String(req.headers.origin || req.headers.referer || "").toLowerCase();
+  if (originOrRef.startsWith("https://")) return true;
+  return Boolean(process.env.VERCEL);
 }
 
-export function clearAdminSessionCookie(res: Response): void {
-  res.append(
-    "Set-Cookie",
-    `${ADMIN_SESSION_COOKIE}=; Path=/api; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=None; Partitioned`,
-  );
+export function setAdminSessionCookie(res: Response, sid: string, req?: Request): void {
+  const maxAgeSec = Math.floor(ADMIN_SESSION_TTL_MS / 1000);
+  const attrs = isHttpsAdminRequest(req)
+    ? `Path=/api; Max-Age=${maxAgeSec}; HttpOnly; Secure; SameSite=None; Partitioned`
+    : `Path=/api; Max-Age=${maxAgeSec}; HttpOnly; SameSite=Lax`;
+  res.append("Set-Cookie", `${ADMIN_SESSION_COOKIE}=${encodeURIComponent(sid)}; ${attrs}`);
+}
+
+export function clearAdminSessionCookie(res: Response, req?: Request): void {
+  const attrs = isHttpsAdminRequest(req)
+    ? `Path=/api; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; Secure; SameSite=None; Partitioned`
+    : `Path=/api; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; HttpOnly; SameSite=Lax`;
+  res.append("Set-Cookie", `${ADMIN_SESSION_COOKIE}=; ${attrs}`);
 }
 
 export function verifyCsrfProtection(req: Request, res: Response): boolean {
