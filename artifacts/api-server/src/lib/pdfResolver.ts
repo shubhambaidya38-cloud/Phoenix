@@ -3,7 +3,6 @@ import path from "path";
 import { fileURLToPath } from "node:url";
 import { db, siteSettingsTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
-import { decodePwMarcoV1Node, decryptPwMarcoV2Node } from "./dynamicStreamResolver";
 
 const currentDir =
   typeof __dirname !== "undefined"
@@ -75,7 +74,7 @@ const memoryCache = new Map<string, ResolvedPdf>();
 
 // Cache file setup (use writable /tmp directory on Vercel serverless)
 const CACHE_DIR = process.env.VERCEL
-  ? "/tmp/your-study-data"
+  ? "/tmp/pwx-data"
   : path.resolve(currentDir, "../../data");
 const CACHE_FILE = path.join(CACHE_DIR, "resolved_notes_cache.json");
 
@@ -198,7 +197,7 @@ async function resolveViaPwThorHttp(
           "Accept": "application/json, text/plain, */*",
           "Cookie": `auth_token=${PWTHOR_TOKEN}`,
         },
-        signal: AbortSignal.timeout(3500),
+        signal: AbortSignal.timeout(6000),
       });
 
       if (!res.ok) {
@@ -373,19 +372,15 @@ function extractAttachmentFromSchedule(
   const toResolved = (att: any, fallbackName?: string, fallbackId?: string): ResolvedPdf | null => {
     const rawKey = typeof att?.key === "string" ? att.key.trim() : "";
     const rawUrl = typeof att?.url === "string" ? att.url.trim() : "";
-    const hasHttpOrMediaUrl = /^https?:\/\//i.test(rawUrl) || rawUrl.startsWith("/api/media/");
-    if (!rawKey && !hasHttpOrMediaUrl) return null;
+    if (!rawKey && !/^https?:\/\//i.test(rawUrl)) return null;
 
-    const normalizedUrl = rawUrl.startsWith("/") ? `https://web.pwmarco.xyz${rawUrl}` : rawUrl;
-    const baseUrl = att?.baseUrl || (rawKey ? "https://static.pw.live/" : "");
+    const baseUrl = att?.baseUrl || "https://static.pw.live/";
+    const key = rawKey || rawUrl;
     const fullUrl = rawKey
-      ? /^https?:\/\//i.test(rawKey)
+      ? rawKey.startsWith("http")
         ? rawKey
-        : rawKey.startsWith("/")
-          ? `https://web.pwmarco.xyz${rawKey}`
-          : baseUrl + rawKey
-      : normalizedUrl;
-    const key = rawKey || fullUrl;
+        : baseUrl + rawKey
+      : rawUrl;
 
     return {
       _id: att?._id || fallbackId || pdfId,
@@ -458,7 +453,7 @@ async function resolveViaScheduleDetails(
           "client-type": "WEB",
           "client-version": "2.2.7",
         },
-        signal: AbortSignal.timeout(4000),
+        signal: AbortSignal.timeout(8000),
       });
       if (!res.ok) continue;
       const json = (await res.json()) as any;
@@ -469,90 +464,6 @@ async function resolveViaScheduleDetails(
     }
   }
   return null;
-}
-
-const PWMARCO_BASE = "https://web.pwmarco.xyz";
-
-async function resolveViaPwMarco(
-  batchId: string,
-  subjectId: string,
-  pdfId: string,
-  homeworkId?: string,
-  attachmentId?: string
-): Promise<ResolvedPdf | null> {
-  if (!pdfId && !homeworkId && !attachmentId) return null;
-
-  const qs = new URLSearchParams({
-    BatchId: batchId || "",
-    SubjectId: subjectId || "",
-    PdfId: pdfId || "",
-    HomeworkId: homeworkId || "",
-    AttachmentId: attachmentId || "",
-  });
-
-  try {
-    const res = await fetch(`${PWMARCO_BASE}/api/GetPdf?${qs.toString()}`, {
-      headers: {
-        "User-Agent":
-          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-        Accept: "application/json, text/plain, */*",
-        Referer: `${PWMARCO_BASE}/`,
-      },
-      signal: AbortSignal.timeout(5000),
-    });
-    if (!res.ok) return null;
-
-    const rawJson = (await res.json().catch(() => null)) as any;
-    let decoded = rawJson;
-    if (rawJson && typeof rawJson === "object" && rawJson.n && rawJson.i && rawJson.d) {
-      try {
-        decoded = decryptPwMarcoV2Node(rawJson);
-      } catch {
-        decoded = null;
-      }
-    } else if (rawJson && typeof rawJson === "object" && rawJson.v === "1" && typeof rawJson.d === "string") {
-      try {
-        decoded = decodePwMarcoV1Node(rawJson.d);
-      } catch {
-        decoded = null;
-      }
-    }
-
-    const d = decoded?.data;
-    if (!d || typeof d !== "object") return null;
-
-    const rawKey = typeof d.key === "string" ? d.key.trim() : "";
-    const rawUrl = typeof d.url === "string" ? d.url.trim() : "";
-    const baseUrl = typeof d.baseUrl === "string" ? d.baseUrl : "";
-
-    let fullUrl = "";
-    if (rawUrl) {
-      fullUrl = /^https?:\/\//i.test(rawUrl)
-        ? rawUrl
-        : `${PWMARCO_BASE}${rawUrl.startsWith("/") ? "" : "/"}${rawUrl}`;
-    } else if (rawKey) {
-      fullUrl = /^https?:\/\//i.test(rawKey)
-        ? rawKey
-        : rawKey.startsWith("/")
-          ? `${PWMARCO_BASE}${rawKey}`
-          : (baseUrl || "https://static.pw.live/") + rawKey;
-    }
-
-    if (!fullUrl) return null;
-
-    return {
-      _id: d._id || attachmentId || homeworkId || pdfId,
-      baseUrl: baseUrl || (rawKey && !rawKey.startsWith("/") ? "https://static.pw.live/" : ""),
-      key: rawKey || fullUrl,
-      name: d.name || "Class Notes.pdf",
-      status: d.status || "Active",
-      type: d.type || "ADMIN",
-      fullUrl,
-    };
-  } catch (err) {
-    console.warn("[PdfResolver] pwmarco HTTP exception:", err);
-    return null;
-  }
 }
 
 /**
@@ -568,11 +479,6 @@ async function resolveViaStudyForAll(
 ): Promise<ResolvedPdf | null> {
   if (!batchId || !pdfId) return null;
 
-  const template = await getPdfResolverUrlTemplate();
-  if (template.includes("studyforall-pw.ai.studio")) {
-    return null;
-  }
-
   const candidateSubjects: string[] = [];
   if (subjectId) candidateSubjects.push(subjectId);
   if (SUBJECT_ID_TO_SLUG[subjectId] && !candidateSubjects.includes(SUBJECT_ID_TO_SLUG[subjectId])) {
@@ -580,6 +486,7 @@ async function resolveViaStudyForAll(
   }
   if (candidateSubjects.length === 0) candidateSubjects.push("");
 
+  const template = await getPdfResolverUrlTemplate();
   for (const subj of candidateSubjects) {
     try {
       const url = template.replace(/\{([a-zA-Z0-9_]+)\}/g, (_m, key) => {
@@ -602,24 +509,19 @@ async function resolveViaStudyForAll(
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
           "Accept": "application/json, text/plain, */*",
         },
-        signal: AbortSignal.timeout(3500),
+        signal: AbortSignal.timeout(8000),
       });
       if (!res.ok) continue;
 
       const json = (await res.json()) as any;
       const d = json?.data;
-      if (d && (d.key || d.url)) {
+      if (d && d.key) {
         const baseUrl = d.baseUrl || "https://static.pw.live/";
-        const rawTarget = d.key || d.url;
-        const fullUrl = /^https?:\/\//i.test(rawTarget)
-          ? rawTarget
-          : rawTarget.startsWith("/")
-            ? `${PWMARCO_BASE}${rawTarget}`
-            : baseUrl + rawTarget;
+        const fullUrl = d.key.startsWith("http") ? d.key : baseUrl + d.key;
         return {
           _id: d._id || attachmentId || homeworkId || pdfId,
           baseUrl,
-          key: d.key || fullUrl,
+          key: d.key,
           name: d.name || "Class Notes.pdf",
           status: d.status || "Active",
           type: d.type || "ADMIN",
@@ -636,11 +538,10 @@ async function resolveViaStudyForAll(
 /**
  * Master PDF key resolver:
  * 1. Checks memory & persistent disk cache
- * 2. Checks web.pwmarco.xyz/api/GetPdf (fast primary live source)
- * 3. Checks custom configured PDF resolver (if customized)
- * 4. Checks direct upstream schedule-details (fallback for Notes & DPPs)
- * 5. Checks local Chrome CDP bridge (non-Vercel local dev only)
- * 6. Checks pwthor HTTP API as legacy fallback
+ * 2. Checks studyforall-pw.ai.studio/api/GetPdf (primary live source)
+ * 3. Checks direct upstream schedule-details (fallback for Notes & DPPs)
+ * 4. Checks local Chrome CDP bridge (if available)
+ * 5. Checks pwthor HTTP API as legacy fallback
  */
 export async function resolvePdfKey(
   batchId: string,
@@ -674,33 +575,25 @@ export async function resolvePdfKey(
     return resolved;
   };
 
-  // 2. Fast live resolver (web.pwmarco.xyz/api/GetPdf)
-  const pwMarcoResolved = await resolveViaPwMarco(batchId, subjectId, pdfId, homeworkId, attachmentId);
-  if (pwMarcoResolved && (pwMarcoResolved.fullUrl || pwMarcoResolved.key)) {
-    return cacheAndReturn(pwMarcoResolved);
-  }
-
-  // 3. Custom configured resolver (if admin customized it away from dead studyforall host)
+  // 2. Primary live resolver (studyforall-pw.ai.studio)
   const studyForAllResolved = await resolveViaStudyForAll(batchId, subjectId, pdfId, homeworkId, attachmentId);
-  if (studyForAllResolved && (studyForAllResolved.fullUrl || studyForAllResolved.key)) {
+  if (studyForAllResolved && studyForAllResolved.key) {
     return cacheAndReturn(studyForAllResolved);
   }
 
-  // 4. Direct upstream schedule-details check (handles Notes, DPPs, and direct attachments)
+  // 3. Direct upstream schedule-details check (handles Notes, DPPs, and direct attachments)
   const directResolved = await resolveViaScheduleDetails(batchId, subjectId, pdfId, homeworkId);
-  if (directResolved && (directResolved.fullUrl || directResolved.key)) {
+  if (directResolved && directResolved.key) {
     return cacheAndReturn(directResolved);
   }
 
-  // 5. Live Chrome DevTools Protocol resolver (local dev fallback only)
-  if (!process.env.VERCEL) {
-    const cdpResolved = await resolveViaCdp(batchId, subjectId, pdfId, homeworkId);
-    if (cdpResolved && cdpResolved.key) {
-      return cacheAndReturn(cdpResolved);
-    }
+  // 4. Live Chrome DevTools Protocol resolver (local fallback)
+  const cdpResolved = await resolveViaCdp(batchId, subjectId, pdfId, homeworkId);
+  if (cdpResolved && cdpResolved.key) {
+    return cacheAndReturn(cdpResolved);
   }
 
-  // 6. Legacy pwthor HTTP API fallback
+  // 5. Legacy pwthor HTTP API fallback
   const httpResolved = await resolveViaPwThorHttp(batchId, subjectId, pdfId, homeworkId);
   if (httpResolved && httpResolved.key) {
     return cacheAndReturn(httpResolved);

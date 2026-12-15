@@ -110,27 +110,19 @@ export interface NoteContent {
   attachmentIds?: Attachment[];
 }
 
-function normalizePwMarcoMedia(raw: string): string {
-  const trimmed = raw.trim();
-  if (!trimmed) return "";
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
-  if (trimmed.startsWith("/")) return `https://web.pwmarco.xyz${trimmed}`;
-  return `https://${trimmed}`;
-}
-
 export function getPdfUrl(attachment: Attachment): string {
   if (!attachment) return "";
   let raw = "";
-  const attAny = attachment as any;
-  if (typeof attAny.url === "string" && attAny.url.trim() !== "") {
-    raw = attAny.url.trim();
-  } else if (attachment.key && typeof attachment.key === "string" && attachment.key.trim() !== "") {
+  if (attachment.key && typeof attachment.key === "string" && attachment.key.trim() !== "") {
     raw = attachment.baseUrl
       ? `${attachment.baseUrl}${attachment.key}`
       : attachment.key;
+  } else if ((attachment as any).url && typeof (attachment as any).url === "string" && /^https?:\/\//i.test((attachment as any).url)) {
+    raw = (attachment as any).url;
   }
   if (!raw) return "";
-  return normalizePwMarcoMedia(raw);
+  if (!raw.startsWith("http")) raw = `https://${raw}`;
+  return raw;
 }
 
 export interface AttachmentUrlItem {
@@ -154,15 +146,8 @@ export async function resolvePdfUrl(
     const res = await fetch(backendUrl, { signal: AbortSignal.timeout(10000) });
     if (res.ok) {
       const json = await res.json();
-      const d = json?.data;
-      if (d?.fullUrl) return normalizePwMarcoMedia(String(d.fullUrl));
-      if (d?.url) return normalizePwMarcoMedia(String(d.url));
-      if (d?.key) {
-        const rawKey = String(d.key);
-        if (/^https?:\/\//i.test(rawKey) || rawKey.startsWith("/")) {
-          return normalizePwMarcoMedia(rawKey);
-        }
-        return (d.baseUrl || "https://static.pw.live/") + rawKey;
+      if (json.data?.key) {
+        return json.data.fullUrl || ((json.data.baseUrl || "https://static.pw.live/") + json.data.key);
       }
     }
   } catch (err) {
@@ -316,73 +301,22 @@ export function useVideoOtp(hexKey: string) {
   });
 }
 
-const DIRECT_BATCHA_URL = "https://semfy-gros.github.io/batches/batcha.json";
-
-function normalizeClientBatches(json: any): { success: boolean; batches: Batch[] } {
-  const lists: any[][] = [];
-  if (Array.isArray(json)) {
-    lists.push(json);
-  } else if (json && typeof json === "object") {
-    if (Array.isArray(json.batches)) lists.push(json.batches);
-    if (Array.isArray(json.vidyapeeth_batches)) lists.push(json.vidyapeeth_batches);
-    if (Array.isArray(json.data)) lists.push(json.data);
-  }
-
-  const seen = new Set<string>();
-  const batches: Batch[] = [];
-  for (const list of lists) {
-    for (const raw of list) {
-      if (!raw || typeof raw !== "object") continue;
-      const id = String(raw._id || raw.batch_id || "").trim();
-      const name = String(raw.name || "").trim();
-      if (!id || !name || seen.has(id)) continue;
-      seen.add(id);
-
-      const previewImage =
-        raw.previewImage ||
-        (typeof raw.photo === "string" && raw.photo.trim() ? raw.photo.trim() : undefined);
-      const cls = raw.class ? `Class ${String(raw.class).trim()}` : "";
-
-      batches.push({
-        _id: id,
-        name,
-        byName: String(raw.byName || "").trim(),
-        ...(previewImage ? { previewImage } : {}),
-        language: String(raw.language || "").trim(),
-        startDate: String(raw.startDate || raw.start_date || "").trim(),
-        endDate: String(raw.endDate || raw.end_date || "").trim(),
-        feeTotal: Number(raw.feeTotal ?? raw.amount ?? 0) || 0,
-        type: String(raw.type || raw.exam || cls || "BATCH").trim(),
-        slug: String(raw.slug || id).trim(),
-      });
-    }
-  }
-
-  return { success: Boolean(json?.success ?? true), batches };
-}
-
 export function useBatches() {
   return useQuery({
     queryKey: ["batches"],
     queryFn: async () => {
-      // Load directly from Fastly GitHub CDN first (<1s, avoids Vercel 4.5MB serverless limit)
-      try {
-        const directRes = await fetch(DIRECT_BATCHA_URL, {
-          signal: AbortSignal.timeout(12000),
-        });
-        if (directRes.ok) {
-          const json = await directRes.json();
-          const parsed = normalizeClientBatches(json);
-          if (parsed.batches.length > 0) return parsed;
-        }
-      } catch {
-        // Fallback to backend proxy below
-      }
-
+      const normalize = (json: any): { success: boolean; batches: Batch[] } => {
+        const list = Array.isArray(json?.batches)
+          ? json.batches
+          : Array.isArray(json?.data)
+            ? json.data
+            : [];
+        return { success: Boolean(json?.success ?? true), batches: list };
+      };
       const res = await fetch(apiUrl("/batches"));
       if (!res.ok) throw new Error("Failed to fetch batches");
       const json = await res.json();
-      return normalizeClientBatches(json);
+      return normalize(json);
     },
     retry: 2,
     staleTime: MIN * 60,

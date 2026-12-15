@@ -1,12 +1,12 @@
-const CACHE_NAME = "your-study-v9";
-const SEG_CACHE_NAME = "your-study-segments-v4";
-const API_CACHE_NAME = "your-study-api-v4";
+const CACHE_NAME = "pwx-v8";
+const SEG_CACHE_NAME = "pwx-segments-v3";
+const API_CACHE_NAME = "pwx-api-v3";
 
 const SEG_MAX = 8000;  // max DASH segment entries (high for full offline lectures)
 const API_MAX = 500;   // max API response entries
 
 // Static shell assets to pre-cache on install
-const STATIC_ASSETS = ["/", "/manifest.json", "/your-study-logo.png", "/favicon.png", "/icon-192.png", "/icon-512.png"];
+const STATIC_ASSETS = ["/", "/manifest.json", "/icon-192.svg", "/icon-512.svg"];
 
 // All API traffic is handled strictly via our own website origin (/api/*)
 const API_ORIGINS = [];

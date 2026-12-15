@@ -12,7 +12,7 @@
 import { useEffect } from "react";
 
 const BASE_SITE = typeof window !== "undefined" ? window.location.origin : "";
-const DEFAULT_OG_IMAGE = "/your-study-logo.png";
+const DEFAULT_OG_IMAGE = "/icon-512.png";
 const SITE_SUFFIX = "YOUR STUDY";
 
 export interface PageMetaOptions {
@@ -141,7 +141,7 @@ export function courseSchema({
   description,
   url,
   image,
-  provider = "YOUR STUDY",
+  provider = "Physics Wallah (PW)",
 }: {
   name: string;
   description: string;
@@ -159,7 +159,7 @@ export function courseSchema({
     provider: {
       "@type": "Organization",
       name: provider,
-      url: BASE_SITE || "/",
+      sameAs: "https://www.pw.live",
     },
     isAccessibleForFree: true,
     educationalLevel: "HighSchool",

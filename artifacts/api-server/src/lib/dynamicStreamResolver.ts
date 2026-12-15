@@ -529,7 +529,7 @@ export async function resolveWithDynamicResolvers(ctx: {
   const resolvers = (await getVideoResolvers()).filter((r) => r.enabled);
   if (resolvers.length === 0) return null;
 
-  const perResolverTimeoutMs = ctx.forceRefresh ? 6500 : 5500;
+  const perResolverTimeoutMs = ctx.forceRefresh ? 15_000 : 15_000;
 
   const tryResolver = async (resolver: VideoResolverConfig): Promise<DynamicResolvedStream> => {
     const targetUrl = fillUrlTemplate(resolver.urlTemplate, ctx);
@@ -550,15 +550,15 @@ export async function resolveWithDynamicResolvers(ctx: {
   };
 
   try {
-    // Query each enabled resolver once in parallel; immediately accept the first valid stream
-    // with >= 12s remaining lifetime so a dead/slow fallback never stalls playback start.
+    // Query each enabled resolver once in parallel; immediately accept one with >= 35s remaining lifetime,
+    // or wait for all settled to pick the freshest signature (> 3s remaining) across providers.
     const resolverPromises = resolvers.map((r) => tryResolver(r));
 
     const results = await Promise.race([
       Promise.any(
         resolverPromises.map(async (p) => {
           const parsed = await p;
-          if ((parsed.expiresInMs ?? 0) < 12_000) {
+          if ((parsed.expiresInMs ?? 0) < 35_000) {
             throw new Error("Short-TTL stream");
           }
           return parsed;

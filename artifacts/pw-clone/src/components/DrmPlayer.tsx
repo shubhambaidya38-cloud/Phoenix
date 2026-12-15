@@ -2672,7 +2672,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
             </h3>
             <p className="text-xs text-white/60 leading-relaxed">
               {error.includes("1001") || error.includes("403")
-                ? "This lecture requires stream authentication because the video server uses signed CloudFront URLs."
+                ? "This lecture requires stream authentication because Physics Wallah uses private AWS CloudFront signatures."
                 : error}
             </p>
           </div>

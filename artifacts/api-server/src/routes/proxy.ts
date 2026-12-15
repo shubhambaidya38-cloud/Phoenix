@@ -37,35 +37,16 @@ function pipeWebStreamToResponse(body: ReadableStream<Uint8Array>, res: ExpressR
   nodeStream.pipe(res);
 }
 
-const DEFAULT_PW_API_URL = "https://pwsecure.gourav23032009.workers.dev/api/pw";
-let cachedPwApiUrl = DEFAULT_PW_API_URL;
-let cachedPwApiAt = 0;
-
-export function invalidatePwApiUrlCache(): void {
-  cachedPwApiAt = 0;
-}
-
 export async function getPwApiUrl() {
-  const now = Date.now();
-  if (now - cachedPwApiAt < 30_000) {
-    return cachedPwApiUrl;
-  }
   try {
     const [setting] = await db
       .select()
       .from(siteSettingsTable)
       .where(eq(siteSettingsTable.key, "pw_api_url"));
-    const raw = typeof setting?.value === "string" ? setting.value.trim() : "";
-    cachedPwApiUrl = /^https?:\/\//i.test(raw) ? raw.replace(/\/+$/, "") : DEFAULT_PW_API_URL;
-  } catch {
-    cachedPwApiUrl = DEFAULT_PW_API_URL;
+    return (setting?.value as string) || "https://pwsecure.gourav23032009.workers.dev/api/pw";
+  } catch (e) {
+    return "https://pwsecure.gourav23032009.workers.dev/api/pw";
   }
-  cachedPwApiAt = now;
-  return cachedPwApiUrl;
-}
-
-function isLegacyDeadPwApi(url: string): boolean {
-  return !url || url.includes("pwsecure.gourav23032009.workers.dev");
 }
 
 const DEFAULT_PWMARCO_URL = "https://web.pwmarco.xyz";
@@ -160,16 +141,7 @@ const CDN_HOSTS = [
   "pwmarco.site",
   "studybeepro.site",
 ];
-const PDF_HOSTS = [
-  "static.pw.live",
-  "pw.live",
-  "cdn.pw.live",
-  "d2bps9p1kiy4ka.cloudfront.net",
-  "testwave.cc",
-  "pwmarco.xyz",
-  "web.pwmarco.xyz",
-  "semfy-gros.github.io",
-];
+const PDF_HOSTS = ["static.pw.live", "pw.live", "cdn.pw.live", "d2bps9p1kiy4ka.cloudfront.net", "testwave.cc"];
 
 function isAllowedCdnHost(hostname: string): boolean {
   return CDN_HOSTS.some((h) => hostname === h || hostname.endsWith(`.${h}`));
@@ -614,13 +586,13 @@ proxyRouter.get("/pwmarco-primary-stream", async (req, res) => {
 
   const base = await getPwMarcoUrl();
 
-  // If subjectId is missing or was corrupted, auto-discover exact subject ID from penpencil or configured custom API
+  // If subjectId is missing or was corrupted, auto-discover exact subject ID from schedule details or batch details
   let subjectCandidates = [effectiveSubjectId].filter(Boolean);
-  const pwApi = await getPwApiUrl();
-  if (subjectCandidates.length === 0 && effectiveBatchId && effectiveLectureId && !isLegacyDeadPwApi(pwApi)) {
+  if (subjectCandidates.length === 0 && effectiveBatchId && effectiveLectureId) {
     try {
+      const pwApi = await getPwApiUrl();
       const sRes = await fetch(`${pwApi}/v1/batches/${effectiveBatchId}/subject/any/schedule/${effectiveLectureId}/schedule-details`, {
-        signal: AbortSignal.timeout(3000),
+        signal: AbortSignal.timeout(3500),
       });
       if (sRes.ok) {
         const sJson: any = await sRes.json();
@@ -635,10 +607,10 @@ proxyRouter.get("/pwmarco-primary-stream", async (req, res) => {
   }
 
   if (subjectCandidates.length === 0 && effectiveBatchId) {
-    const detailsBase = !isLegacyDeadPwApi(pwApi) ? pwApi : "https://api.penpencil.co";
     try {
-      const bRes = await fetch(`${detailsBase}/v3/batches/${effectiveBatchId}/details`, {
-        signal: AbortSignal.timeout(3500),
+      const pwApi = await getPwApiUrl();
+      const bRes = await fetch(`${pwApi}/v3/batches/${effectiveBatchId}/details`, {
+        signal: AbortSignal.timeout(4000),
       });
       if (bRes.ok) {
         const bJson: any = await bRes.json();
@@ -726,7 +698,7 @@ proxyRouter.get("/pwmarco-primary-stream", async (req, res) => {
             "Referer": `${base}/watch?batchId=${effectiveBatchId}`,
             "Accept": "application/json, text/plain, */*",
           },
-          signal: AbortSignal.timeout(6000),
+          signal: AbortSignal.timeout(12000),
         });
 
         const cookieStr = extractCookieHeader(upstream.headers);
@@ -1349,14 +1321,7 @@ const OBJECT_ID = /^[a-f\d]{24}$/i;
 
 function pwAssetUrl(asset: any, fallback?: string): string {
   if (asset?.baseUrl && asset?.key) return `${asset.baseUrl}${asset.key}`;
-  if (asset?.url && typeof asset.url === "string") {
-    if (/^https?:\/\//i.test(asset.url)) return asset.url;
-    if (asset.url.startsWith("/")) return `https://web.pwmarco.xyz${asset.url}`;
-  }
-  if (asset?.key && typeof asset.key === "string") {
-    if (/^https?:\/\//i.test(asset.key)) return asset.key;
-    if (asset.key.startsWith("/")) return `https://web.pwmarco.xyz${asset.key}`;
-  }
+  if (asset?.url && /^https?:\/\//i.test(asset.url)) return asset.url;
   if (fallback && /^https?:\/\//i.test(fallback)) return fallback;
   if (fallback) return `https://static.pw.live/${fallback.replace(/^\/+/, "")}`;
   return "";
@@ -1515,7 +1480,7 @@ proxyRouter.get("/video-download", async (req, res) => {
       return;
     }
 
-    const safeName = (requestedName || "your-study-video.mp4")
+    const safeName = (requestedName || "pwx-video.mp4")
       .replace(/[^a-zA-Z0-9._-]/g, "_")
       .slice(0, 120);
     res.status(200);
@@ -1596,7 +1561,7 @@ proxyRouter.get(["/GetPdf", "/get-pdf", "/getPdf"], async (req, res) => {
 
   try {
     const resolved = await resolvePdfKey(batchId || "", subjectId || "", pdfId || "", homeworkId || "", attachmentId || "");
-    if (!resolved || (!resolved.fullUrl && !resolved.key)) {
+    if (!resolved || !resolved.key) {
       res.status(404).json({ error: "Unable to resolve PDF storage key" });
       return;
     }
@@ -1643,9 +1608,9 @@ proxyRouter.get(["/pdf", "/proxy-pdf"], async (req, res) => {
   try {
     const upstream = await fetch(fullUrl, {
       headers: {
-        "User-Agent": "Mozilla/5.0 (compatible; YourStudy/1.0)",
-        "Referer": parsed.hostname.includes("pwmarco") ? "https://web.pwmarco.xyz/" : "https://www.pw.live/",
-        "Origin": parsed.hostname.includes("pwmarco") ? "https://web.pwmarco.xyz" : "https://www.pw.live",
+        "User-Agent": "Mozilla/5.0 (compatible; PWX/1.0)",
+        "Referer": "https://www.pw.live/",
+        "Origin": "https://www.pw.live",
       },
     });
 
@@ -1678,7 +1643,7 @@ proxyRouter.get(["/pdf", "/proxy-pdf"], async (req, res) => {
 proxyRouter.get("/proxy", async (req, res) => {
   if (req.query.ping === "1") {
     applySiteCors(req, res);
-    res.json({ ok: true, service: "your-study-video-proxy" });
+    res.json({ ok: true, service: "pwx-video-proxy" });
     return;
   }
 
@@ -1802,11 +1767,7 @@ proxyRouter.get("/proxy", async (req, res) => {
     if (upstream.status >= 400) {
       res.setHeader("Cache-Control", "no-store");
     }
-    const resolvedCt =
-      lowerPath.endsWith(".pdf") && !lowerCT.includes("pdf")
-        ? "application/pdf"
-        : contentType || "video/mp4";
-    res.setHeader("Content-Type", resolvedCt);
+    res.setHeader("Content-Type", contentType || "video/mp4");
     const cr = upstream.headers.get("content-range");
     if (cr) res.setHeader("Content-Range", cr);
     const ar = upstream.headers.get("accept-ranges");
@@ -1941,7 +1902,7 @@ proxyRouter.get("/drive/files", async (req, res) => {
       headers: {
         "Referer": "https://materialforjee.onrender.com/",
         "Origin": "https://materialforjee.onrender.com",
-        "User-Agent": "Mozilla/5.0 (compatible; YourStudy/1.0)",
+        "User-Agent": "Mozilla/5.0 (compatible; PWX/1.0)",
       },
     });
 
@@ -2053,81 +2014,16 @@ proxyRouter.get("/streama-proxy", async (req, res) => {
 
 
 // ── Batches catalog proxy (cached in-memory for 30 min, zero browser CORS/timeout issues) ──
-const BATCHES_SOURCE_URL = "https://semfy-gros.github.io/batches/batcha.json";
-const BATCHES_CACHE_TTL_MS = 30 * 60 * 1000;
-const VERCEL_SAFE_PAYLOAD_BYTES = 3_800_000;
-
-interface NormalizedBatchItem {
-  _id: string;
-  name: string;
-  byName: string;
-  previewImage?: { baseUrl: string; key: string } | string;
-  language: string;
-  startDate: string;
-  endDate: string;
-  feeTotal: number;
-  type: string;
-  slug: string;
-}
-
-let cachedBatchesList: NormalizedBatchItem[] | null = null;
+const BATCHES_SOURCE_URL = "https://rarestudy.github.io/rarestudy/batches.json?v=1780587098748";
+let cachedBatchesBody: Buffer | null = null;
 let cachedBatchesAt = 0;
-let inflightBatchesFetch: Promise<NormalizedBatchItem[]> | null = null;
+const BATCHES_CACHE_TTL_MS = 30 * 60 * 1000;
+let inflightBatchesFetch: Promise<Buffer> | null = null;
 
-function normalizeBatchItem(raw: any): NormalizedBatchItem | null {
-  if (!raw || typeof raw !== "object") return null;
-  const id = String(raw._id || raw.batch_id || "").trim();
-  const name = String(raw.name || "").trim();
-  if (!id || !name) return null;
-
-  const previewImage =
-    raw.previewImage ||
-    (typeof raw.photo === "string" && raw.photo.trim() ? raw.photo.trim() : "");
-
-  const cls = raw.class ? `Class ${String(raw.class).trim()}` : "";
-  const typeVal = String(raw.type || raw.exam || cls || "BATCH").trim();
-
-  return {
-    _id: id,
-    name,
-    byName: String(raw.byName || "").trim(),
-    ...(previewImage ? { previewImage } : {}),
-    language: String(raw.language || "").trim(),
-    startDate: String(raw.startDate || raw.start_date || "").trim(),
-    endDate: String(raw.endDate || raw.end_date || "").trim(),
-    feeTotal: Number(raw.feeTotal ?? raw.amount ?? 0) || 0,
-    type: typeVal,
-    slug: String(raw.slug || id).trim(),
-  };
-}
-
-function parseAndNormalizeBatches(rawJson: any): NormalizedBatchItem[] {
-  const lists: any[][] = [];
-  if (Array.isArray(rawJson)) {
-    lists.push(rawJson);
-  } else if (rawJson && typeof rawJson === "object") {
-    if (Array.isArray(rawJson.batches)) lists.push(rawJson.batches);
-    if (Array.isArray(rawJson.vidyapeeth_batches)) lists.push(rawJson.vidyapeeth_batches);
-    if (Array.isArray(rawJson.data)) lists.push(rawJson.data);
-  }
-
-  const seen = new Set<string>();
-  const normalized: NormalizedBatchItem[] = [];
-  for (const list of lists) {
-    for (const raw of list) {
-      const item = normalizeBatchItem(raw);
-      if (!item || seen.has(item._id)) continue;
-      seen.add(item._id);
-      normalized.push(item);
-    }
-  }
-  return normalized;
-}
-
-async function fetchBatchesCatalog(): Promise<NormalizedBatchItem[]> {
+async function fetchBatchesCatalog(): Promise<Buffer> {
   const now = Date.now();
-  if (cachedBatchesList && now - cachedBatchesAt < BATCHES_CACHE_TTL_MS) {
-    return cachedBatchesList;
+  if (cachedBatchesBody && now - cachedBatchesAt < BATCHES_CACHE_TTL_MS) {
+    return cachedBatchesBody;
   }
   if (inflightBatchesFetch) return inflightBatchesFetch;
 
@@ -2138,18 +2034,17 @@ async function fetchBatchesCatalog(): Promise<NormalizedBatchItem[]> {
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
           "Accept": "application/json",
         },
-        signal: AbortSignal.timeout(25000),
+        signal: AbortSignal.timeout(30000),
       });
       if (!upstream.ok) {
         throw new Error(`Batches upstream HTTP ${upstream.status}`);
       }
-      const rawJson = await upstream.json();
-      const parsed = parseAndNormalizeBatches(rawJson);
-      cachedBatchesList = parsed;
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      cachedBatchesBody = buf;
       cachedBatchesAt = Date.now();
-      return parsed;
+      return buf;
     } catch (err) {
-      if (cachedBatchesList) return cachedBatchesList;
+      if (cachedBatchesBody) return cachedBatchesBody;
       throw err;
     } finally {
       inflightBatchesFetch = null;
@@ -2161,185 +2056,17 @@ async function fetchBatchesCatalog(): Promise<NormalizedBatchItem[]> {
 
 proxyRouter.get("/batches", async (req, res) => {
   try {
-    const allBatches = await fetchBatchesCatalog();
-    const q = typeof req.query.q === "string" ? req.query.q.trim().toLowerCase() : "";
-    const category = typeof req.query.category === "string" ? req.query.category.trim().toLowerCase() : "";
-    const pageRaw = req.query.page ? Number.parseInt(String(req.query.page), 10) : 0;
-    const limitRaw = req.query.limit ? Number.parseInt(String(req.query.limit), 10) : 0;
-
-    let items = allBatches;
-    if (q) {
-      const words = q.split(/\s+/).filter(Boolean);
-      items = items.filter((b) => {
-        const hay = `${b.name} ${b.byName} ${b.type} ${b.language}`.toLowerCase();
-        return words.every((w) => hay.includes(w));
-      });
-    }
-    if (category && category !== "all") {
-      items = items.filter((b) =>
-        `${b.name} ${b.byName} ${b.type}`.toLowerCase().includes(category),
-      );
-    }
-
-    const totalCount = items.length;
-    let outBatches = items;
-    let truncated = false;
-
-    if (limitRaw > 0) {
-      const page = pageRaw > 0 ? pageRaw : 1;
-      const limit = Math.min(Math.max(1, limitRaw), 5000);
-      const start = (page - 1) * limit;
-      outBatches = items.slice(start, start + limit);
-    } else if (process.env.VERCEL || items.length > 9000) {
-      // Keep unpaginated response strictly below Vercel's 4.5 MB serverless payload cap
-      let byteEstimate = 64;
-      const capped: NormalizedBatchItem[] = [];
-      for (const b of items) {
-        const len = Buffer.byteLength(JSON.stringify(b)) + 1;
-        if (byteEstimate + len > VERCEL_SAFE_PAYLOAD_BYTES) {
-          truncated = true;
-          break;
-        }
-        byteEstimate += len;
-        capped.push(b);
-      }
-      outBatches = capped;
-    }
-
+    const buf = await fetchBatchesCatalog();
     res.setHeader("Content-Type", "application/json; charset=utf-8");
-    res.setHeader("Cache-Control", "public, max-age=300, s-maxage=600, stale-while-revalidate=1800");
+    res.setHeader("Cache-Control", "public, max-age=300, stale-while-revalidate=1800");
     applySiteCors(req, res);
-    res.json({
-      success: true,
-      totalCount,
-      truncated,
-      batches: outBatches,
-    });
+    res.send(buf);
   } catch (err) {
     res.status(502).json({ success: false, error: "Failed to fetch batches catalog" });
   }
 });
 
-// ── Smart PW API proxy (routes subjects, topics, contents, schedule & fallback cleanly) ──
-const PENPENCIL_API = "https://api.penpencil.co";
-const PWMARCO_API_ORIGIN = "https://web.pwmarco.xyz";
-
-const PW_BROWSER_HEADERS: Record<string, string> = {
-  "User-Agent":
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-  Accept: "application/json, text/plain, */*",
-  "Accept-Language": "en-IN,en;q=0.9",
-};
-
-function decodePwMarcoPayload(raw: any): any {
-  if (!raw || typeof raw !== "object") return raw;
-  if (raw.n && raw.i && raw.d) {
-    try {
-      return decryptPwMarcoV2Node(raw);
-    } catch {
-      return null;
-    }
-  }
-  if (raw.v === "1" && typeof raw.d === "string") {
-    try {
-      return decodePwMarcoV1Node(raw.d);
-    } catch {
-      return null;
-    }
-  }
-  return raw;
-}
-
-function normalizeMediaUrlInAttachment(att: any): void {
-  if (!att || typeof att !== "object") return;
-  if (typeof att.url === "string" && att.url.startsWith("/")) {
-    att.url = `${PWMARCO_API_ORIGIN}${att.url}`;
-  }
-  if (typeof att.key === "string" && att.key.startsWith("/")) {
-    att.key = `${PWMARCO_API_ORIGIN}${att.key}`;
-  }
-}
-
-function normalizeContentMediaUrls(items: any): any {
-  if (!Array.isArray(items)) return items;
-  for (const item of items) {
-    if (!item || typeof item !== "object") continue;
-    if (Array.isArray(item.homeworkIds)) {
-      for (const hw of item.homeworkIds) {
-        if (hw && Array.isArray(hw.attachmentIds)) {
-          hw.attachmentIds.forEach(normalizeMediaUrlInAttachment);
-        }
-      }
-    }
-    if (Array.isArray(item.attachmentIds)) {
-      item.attachmentIds.forEach(normalizeMediaUrlInAttachment);
-    }
-    if (Array.isArray(item.urls)) {
-      for (const u of item.urls) {
-        if (u && typeof u.url === "string" && u.url.startsWith("/")) {
-          u.url = `${PWMARCO_API_ORIGIN}${u.url}`;
-        }
-      }
-    }
-  }
-  return items;
-}
-
-function setProxyCacheHeader(res: ExpressResponse, rawPath: string, method: string, status: number): void {
-  if (
-    method.toUpperCase() !== "GET" ||
-    status !== 200 ||
-    rawPath.includes("get-otp") ||
-    rawPath.includes("start-test") ||
-    rawPath.includes("todays-schedule")
-  ) {
-    res.setHeader("Cache-Control", "no-store");
-    return;
-  }
-  res.setHeader("Cache-Control", "public, max-age=60, s-maxage=120, stale-while-revalidate=600");
-}
-
-interface PwProxyCacheEntry {
-  status: number;
-  ct: string;
-  bodyText: string;
-  expiresAt: number;
-}
-const pwProxyResponseCache = new Map<string, PwProxyCacheEntry>();
-const pwProxyInflight = new Map<string, Promise<PwProxyCacheEntry | null>>();
-const PW_PROXY_CACHE_TTL_MS = 180_000;
-const PW_PROXY_CACHE_MAX = 250;
-
-function isCacheablePwProxyGet(rawPath: string, method: string): boolean {
-  return (
-    method === "GET" &&
-    !rawPath.includes("get-otp") &&
-    !rawPath.includes("start-test") &&
-    !rawPath.includes("todays-schedule")
-  );
-}
-
-function getPwProxyCached(key: string): PwProxyCacheEntry | null {
-  const entry = pwProxyResponseCache.get(key);
-  if (!entry) return null;
-  if (Date.now() > entry.expiresAt) {
-    pwProxyResponseCache.delete(key);
-    return null;
-  }
-  return entry;
-}
-
-function setPwProxyCached(key: string, entry: Omit<PwProxyCacheEntry, "expiresAt">): void {
-  if (pwProxyResponseCache.size >= PW_PROXY_CACHE_MAX) {
-    const oldestKey = pwProxyResponseCache.keys().next().value;
-    if (oldestKey) pwProxyResponseCache.delete(oldestKey);
-  }
-  pwProxyResponseCache.set(key, {
-    ...entry,
-    expiresAt: Date.now() + PW_PROXY_CACHE_TTL_MS,
-  });
-}
-
+// ── PW API proxy (forwards /api/pw-proxy/* to configured PW_API with allowed Origin) ──
 proxyRouter.options("/pw-proxy/{*path}", (req, res) => {
   applySiteCors(req, res);
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
@@ -2350,212 +2077,40 @@ proxyRouter.options("/pw-proxy/{*path}", (req, res) => {
 proxyRouter.all("/pw-proxy/{*path}", async (req, res) => {
   try {
     const base = (await getPwApiUrl()).replace(/\/+$/, "");
-    const rawPath = (Array.isArray(req.params.path)
+    const rawPath = Array.isArray(req.params.path)
       ? req.params.path.join("/")
-      : (req.params.path ?? "")
-    ).replace(/^\/+/, "");
+      : (req.params.path ?? "");
     const qsIndex = req.originalUrl.indexOf("?");
     const qs = qsIndex !== -1 ? req.originalUrl.slice(qsIndex) : "";
-    const method = req.method.toUpperCase();
-    const useCustomFirst = !isLegacyDeadPwApi(base);
-    const cacheable = isCacheablePwProxyGet(rawPath, method);
-    const cacheKey = `${base}|${rawPath}${qs}`;
+    const targetUrl = `${base}/${rawPath.replace(/^\/+/, "")}${qs}`;
 
-    if (cacheable) {
-      const cached = getPwProxyCached(cacheKey);
-      if (cached) {
-        applySiteCors(req, res);
-        setProxyCacheHeader(res, rawPath, method, cached.status);
-        res.setHeader("Content-Type", cached.ct);
-        res.status(cached.status).send(cached.bodyText);
-        return;
-      }
-      const existingInflight = pwProxyInflight.get(cacheKey);
-      if (existingInflight) {
-        const result = await existingInflight;
-        if (result) {
-          applySiteCors(req, res);
-          setProxyCacheHeader(res, rawPath, method, result.status);
-          res.setHeader("Content-Type", result.ct);
-          res.status(result.status).send(result.bodyText);
-          return;
-        }
-      }
-    }
-
-    const sendAndCache = (status: number, body: unknown, ct = "application/json; charset=utf-8") => {
-      const bodyText = typeof body === "string" ? body : JSON.stringify(body);
-      if (cacheable && status === 200) {
-        setPwProxyCached(cacheKey, { status, ct, bodyText });
-      }
-      applySiteCors(req, res);
-      setProxyCacheHeader(res, rawPath, method, status);
-      res.setHeader("Content-Type", ct);
-      res.status(status).send(bodyText);
+    const headers: Record<string, string> = {
+      "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+      "Origin": "https://pwx.pages.dev",
+      "Referer": "https://pwx.pages.dev/",
+      "Accept": "application/json, text/plain, */*",
     };
+    const contentTypeHeader = req.headers["content-type"];
+    if (typeof contentTypeHeader === "string" && contentTypeHeader) {
+      headers["Content-Type"] = contentTypeHeader;
+    }
 
-    const tryForwardJson = async (targetUrl: string, timeoutMs = 8000): Promise<{ status: number; body: any; ct: string } | null> => {
-      const headers: Record<string, string> = { ...PW_BROWSER_HEADERS };
-      const contentTypeHeader = req.headers["content-type"];
-      if (typeof contentTypeHeader === "string" && contentTypeHeader) {
-        headers["Content-Type"] = contentTypeHeader;
-      }
-      const init: RequestInit = {
-        method,
-        headers,
-        signal: AbortSignal.timeout(timeoutMs),
-      };
-      if (!["GET", "HEAD", "OPTIONS"].includes(method) && req.body !== undefined) {
-        init.body = typeof req.body === "string" ? req.body : JSON.stringify(req.body);
-      }
-      const upstream = await fetch(targetUrl, init);
-      const ct = upstream.headers.get("content-type") || "application/json; charset=utf-8";
-      const text = await upstream.text();
-      let json: any = null;
-      try {
-        json = JSON.parse(text);
-      } catch {
-        json = text;
-      }
-      return { status: upstream.status, body: json, ct };
+    const init: RequestInit = {
+      method: req.method,
+      headers,
+      signal: AbortSignal.timeout(25000),
     };
-
-    if (useCustomFirst) {
-      try {
-        const customRes = await tryForwardJson(`${base}/${rawPath}${qs}`, 6000);
-        if (customRes && customRes.status >= 200 && customRes.status < 400) {
-          applySiteCors(req, res);
-          setProxyCacheHeader(res, rawPath, method, customRes.status);
-          res.setHeader("Content-Type", customRes.ct);
-          res.status(customRes.status);
-          res.send(typeof customRes.body === "string" ? customRes.body : JSON.stringify(customRes.body));
-          return;
-        }
-      } catch {
-        // Fall through to fast direct upstreams
-      }
+    if (!["GET", "HEAD", "OPTIONS"].includes(req.method.toUpperCase()) && req.body !== undefined) {
+      init.body = typeof req.body === "string" ? req.body : JSON.stringify(req.body);
     }
 
-    // 1. Batch details & subjects (fast ~450ms via api.penpencil.co)
-    if (/^v[123]\/batches\/[^/]+\/(?:details|subjects)$/i.test(rawPath)) {
-      const penRes = await tryForwardJson(`${PENPENCIL_API}/${rawPath}${qs}`, 8000);
-      if (penRes) {
-        applySiteCors(req, res);
-        setProxyCacheHeader(res, rawPath, method, penRes.status);
-        res.status(penRes.status).json(penRes.body);
-        return;
-      }
-    }
-
-    // 2. Subject chapters/topics (api.penpencil.co v1 works fast ~480ms; web.pwmarco.xyz SubjectInfo as fallback)
-    const topicsMatch = rawPath.match(/^v[123]\/batches\/([^/]+)\/subject\/([^/]+)\/topics$/i);
-    if (topicsMatch) {
-      const [, bid, sid] = topicsMatch;
-      try {
-        const penRes = await tryForwardJson(`${PENPENCIL_API}/v1/batches/${encodeURIComponent(bid)}/subject/${encodeURIComponent(sid)}/topics${qs}`, 6000);
-        if (penRes && penRes.status === 200 && penRes.body?.success !== false && Array.isArray(penRes.body?.data)) {
-          applySiteCors(req, res);
-          setProxyCacheHeader(res, rawPath, method, 200);
-          res.status(200).json(penRes.body);
-          return;
-        }
-      } catch {
-        // fall back to pwmarco SubjectInfo
-      }
-
-      const page = String(req.query.page || "1");
-      const marcoUrl = `${PWMARCO_API_ORIGIN}/api/SubjectInfo?BatchId=${encodeURIComponent(bid)}&SubjectId=${encodeURIComponent(sid)}&page=${encodeURIComponent(page)}`;
-      const marcoRes = await fetch(marcoUrl, {
-        headers: { ...PW_BROWSER_HEADERS, Referer: `${PWMARCO_API_ORIGIN}/` },
-        signal: AbortSignal.timeout(8000),
-      });
-      const rawMarco = await marcoRes.json().catch(() => null);
-      const decoded = decodePwMarcoPayload(rawMarco);
-      if (marcoRes.ok && decoded && Array.isArray(decoded.data)) {
-        applySiteCors(req, res);
-        setProxyCacheHeader(res, rawPath, method, 200);
-        res.status(200).json({ success: true, ...decoded });
-        return;
-      }
-      res.status(marcoRes.status || 502).json(decoded || { success: false, data: [] });
-      return;
-    }
-
-    // 3. Topic contents: videos, notes, DppNotes (web.pwmarco.xyz/api/TopicInfo)
-    const contentsMatch = rawPath.match(/^v[123]\/batches\/([^/]+)\/subject\/([^/]+)\/contents$/i);
-    if (contentsMatch) {
-      const [, bid, sid] = contentsMatch;
-      const page = String(req.query.page || "1");
-      const contentType = String(req.query.contentType || "videos");
-      const tag = String(req.query.tag || req.query.topicId || "");
-
-      const marcoUrl = `${PWMARCO_API_ORIGIN}/api/TopicInfo?BatchId=${encodeURIComponent(bid)}&SubjectId=${encodeURIComponent(sid)}&TopicId=${encodeURIComponent(tag)}&ContentType=${encodeURIComponent(contentType)}&page=${encodeURIComponent(page)}`;
-      const marcoRes = await fetch(marcoUrl, {
-        headers: { ...PW_BROWSER_HEADERS, Referer: `${PWMARCO_API_ORIGIN}/` },
-        signal: AbortSignal.timeout(10000),
-      });
-      const rawMarco = await marcoRes.json().catch(() => null);
-      const decoded = decodePwMarcoPayload(rawMarco);
-
-      if (marcoRes.ok && decoded && typeof decoded === "object") {
-        const list = normalizeContentMediaUrls(Array.isArray(decoded.data) ? decoded.data : []);
-        applySiteCors(req, res);
-        setProxyCacheHeader(res, rawPath, method, 200);
-        res.status(200).json({
-          success: true,
-          ...decoded,
-          data: list,
-        });
-        return;
-      }
-
-      res.status(marcoRes.status || 502).json({ success: false, data: [] });
-      return;
-    }
-
-    // 4. Today's schedule (POST https://web.pwmarco.xyz/api/todays-schedule)
-    const schedMatch = rawPath.match(/^v[123]\/batches\/([^/]+)\/todays-schedule$/i);
-    if (schedMatch) {
-      const bid = schedMatch[1];
-      const marcoRes = await fetch(`${PWMARCO_API_ORIGIN}/api/todays-schedule`, {
-        method: "POST",
-        headers: {
-          ...PW_BROWSER_HEADERS,
-          "Content-Type": "application/json",
-          Origin: PWMARCO_API_ORIGIN,
-          Referer: `${PWMARCO_API_ORIGIN}/`,
-        },
-        body: JSON.stringify({ batchId: bid }),
-        signal: AbortSignal.timeout(8000),
-      });
-      const rawMarco = await marcoRes.json().catch(() => null);
-      const decoded = decodePwMarcoPayload(rawMarco);
-      if (marcoRes.ok && decoded && typeof decoded === "object") {
-        applySiteCors(req, res);
-        setProxyCacheHeader(res, rawPath, method, 200);
-        res.status(200).json({
-          success: true,
-          ...decoded,
-          data: Array.isArray(decoded.data) ? decoded.data : [],
-        });
-        return;
-      }
-      res.status(marcoRes.status || 502).json({ success: false, data: [] });
-      return;
-    }
-
-    // 5. Fallback forward to api.penpencil.co (and configured custom base if non-pwsecure)
-    const fallbackRes = await tryForwardJson(`${PENPENCIL_API}/${rawPath}${qs}`, 10000);
-    if (fallbackRes) {
-      applySiteCors(req, res);
-      setProxyCacheHeader(res, rawPath, method, fallbackRes.status);
-      res.setHeader("Content-Type", fallbackRes.ct);
-      res.status(fallbackRes.status);
-      res.send(typeof fallbackRes.body === "string" ? fallbackRes.body : JSON.stringify(fallbackRes.body));
-      return;
-    }
-
-    res.status(502).json({ success: false, error: "PW upstream unavailable" });
+    const upstream = await fetch(targetUrl, init);
+    const ct = upstream.headers.get("content-type") || "application/json; charset=utf-8";
+    applySiteCors(req, res);
+    res.setHeader("Content-Type", ct);
+    res.status(upstream.status);
+    const buf = Buffer.from(await upstream.arrayBuffer());
+    res.end(buf);
   } catch (err) {
     req.log.error({ err }, "pw-proxy fetch failed");
     if (!res.headersSent) {

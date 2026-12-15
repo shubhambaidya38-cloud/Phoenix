@@ -82,48 +82,14 @@ app.use(express.json());
 app.use(express.urlencoded({ extended: true }));
 
 let dbInitPromise: Promise<void> | null = null;
-function triggerDbInit(): Promise<void> {
+app.use(async (_req, _res, next) => {
   if (!dbInitPromise) {
     dbInitPromise = ensureTables().catch((err) => {
       logger.error({ err }, "Failed to initialize DB tables on request");
       dbInitPromise = null;
     });
   }
-  return dbInitPromise;
-}
-
-const FAST_PROXY_PREFIXES = [
-  "/api/health",
-  "/api/batches",
-  "/api/pw-proxy",
-  "/api/GetPdf",
-  "/api/get-pdf",
-  "/api/getPdf",
-  "/api/pdf",
-  "/api/proxy-pdf",
-  "/api/proxy",
-  "/api/pwmarco-primary-stream",
-  "/api/pwmarco-video-url",
-  "/api/pwmarco-stream-url",
-  "/api/own-stream-url",
-  "/api/resolve-stream",
-  "/api/akp-video-url",
-  "/api/pw-schedule-assets",
-  "/api/pw-video",
-  "/api/dash-seg",
-  "/api/og",
-  "/sitemap.xml",
-];
-
-app.use(async (req, _res, next) => {
-  const init = triggerDbInit();
-  const reqPath = req.path || "";
-  const isFastRoute = FAST_PROXY_PREFIXES.some(
-    (prefix) => reqPath === prefix || reqPath.startsWith(prefix + "/"),
-  );
-  if (!isFastRoute) {
-    await init;
-  }
+  await dbInitPromise;
   next();
 });
 
@@ -208,7 +174,7 @@ export async function mountFrontend(serverApp: Express) {
       serverApp.get("/{*path}", ssrMiddleware);
     } else {
       serverApp.get("/", (_req, res) => {
-        res.json({ status: "ok", service: "your-study-api", mode: "api-only" });
+        res.json({ status: "ok", service: "pwx-api", mode: "api-only" });
       });
     }
     return;

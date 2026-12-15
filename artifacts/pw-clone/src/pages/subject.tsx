@@ -172,7 +172,7 @@ export default function Subject() {
   const subjectName = (Array.isArray(batchData?.data?.subjects) ? batchData.data.subjects.find(s => s._id === subjectId)?.subject : undefined) || "Subject";
 
   usePageMeta({
-    title: `${subjectName} — ${batchName} | Lectures & Chapters`,
+    title: `${subjectName} — ${batchName} | Free PW Lectures`,
     description: `Browse all ${subjectName} chapters in ${batchName} on YOUR STUDY. Open video lectures, notes and DPP sheets.`,
     canonical: `/batch/${batchId}/subject/${subjectId}`,
     schema: breadcrumbSchema([

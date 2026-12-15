@@ -347,7 +347,7 @@ const FALLBACK_CLEAR_KEYS = null;
 let SLIDES      = [];
 let NOTES       = [];
 let DPP_NOTES   = [];
-let TOPIC_NAME  = urlParams.get('title') || "YOUR STUDY Lecture";
+let TOPIC_NAME  = urlParams.get('title') || "Physics Wallah Lecture";
 
 function fmt(s){s=Math.floor(s||0);const h=Math.floor(s/3600),m=Math.floor((s%3600)/60),sc=s%60;return h>0?`${h}:${String(m).padStart(2,'0')}:${String(sc).padStart(2,'0')}`:`${m}:${String(sc).padStart(2,'0')}`;}
 
