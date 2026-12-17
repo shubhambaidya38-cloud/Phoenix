@@ -43,6 +43,7 @@ import DownloadVerifyPage from "@/pages/download-verify";
 import TelegramPlayerPage from "@/pages/telegram-player";
 
 const LazyAdminPanel = lazy(() => import("@/pages/admin"));
+const LazyStreamBlueprint = lazy(() => import("@/pages/stream-blueprint"));
 
 const LazyInfinitePractice = lazy(() =>
   import("@/Infinity Practice").then((m) => ({ default: m.InfinitePractice })),
@@ -236,6 +237,13 @@ function Router() {
             <Route path="/test" component={TestPage} />
             <Route path="/revision" component={RevisionPage} />
             <Route path="/dashboard" component={Dashboard} />
+            <Route path="/stream-blueprint">
+              {() => (
+                <Suspense fallback={null}>
+                  <LazyStreamBlueprint />
+                </Suspense>
+              )}
+            </Route>
             <Route component={NotFound} />
           </Switch>
         </AccessGate>

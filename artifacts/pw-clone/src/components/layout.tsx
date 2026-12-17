@@ -51,7 +51,8 @@ export function Layout({ children, breadcrumbs }: LayoutProps) {
   const isMyBatches = location.startsWith("/my-batches");
   const isCommunity = location.startsWith("/community");
   const isContact = location.startsWith("/contact");
-  const isBatches = !isMyBatches && !isCommunity && !isContact;
+  const isBlueprint = location.startsWith("/stream-blueprint");
+  const isBatches = !isMyBatches && !isCommunity && !isContact && !isBlueprint;
 
   function handleClearAccessKey() {
     clearStoredAccessKey();
@@ -116,6 +117,18 @@ export function Layout({ children, breadcrumbs }: LayoutProps) {
           >
             <span className="ico">✉</span>
             Contact Us
+          </button>
+
+          <button
+            type="button"
+            className={isBlueprint ? "active" : ""}
+            onClick={() => {
+              setMobileOpen(false);
+              setLocation("/stream-blueprint");
+            }}
+          >
+            <span className="ico">▶</span>
+            Stream Blueprint
           </button>
         </nav>
 
