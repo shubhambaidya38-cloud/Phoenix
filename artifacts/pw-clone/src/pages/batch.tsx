@@ -4,7 +4,7 @@ import { useBatchDetails, useTodaysSchedule, useBatchTests, useTestInstructions,
 import { useEnrolledBatches } from "@/hooks/useEnrolledBatches";
 import { Layout } from "@/components/layout";
 import { LazyImage } from "@/components/lazy-image";
-import { Link, useParams } from "wouter";
+import { Link, useLocation, useParams } from "wouter";
 import { motion, AnimatePresence } from "framer-motion";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Button } from "@/components/ui/button";
@@ -15,7 +15,7 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle, AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
-import { AlertCircle, BookOpen, User, PlayCircle, Check, Share2, X, CheckCircle2, CalendarDays, Radio, Clock, RefreshCw, FileText, Dumbbell, Zap, FlaskConical, Calculator, Dna, BookText, ChevronLeft, ChevronRight, ClipboardList, Trophy, Timer, HelpCircle, Target } from "lucide-react";
+import { AlertCircle, ArrowRight, BookOpen, PlayCircle, Check, Share2, X, CheckCircle2, CalendarDays, Radio, Clock, RefreshCw, FileText, Dumbbell, Zap, FlaskConical, Calculator, Dna, BookText, ChevronLeft, ChevronRight, ClipboardList, Trophy, Timer, HelpCircle, Target } from "lucide-react";
 import { ogUrl } from "@/lib/apiUrl";
 import { useVerifiedAccess } from "@/hooks/useAdmin";
 
@@ -412,6 +412,7 @@ function getDifficultyColor(level?: string) {
 
 function TestCard({ test, batchId }: { test: Test; batchId: string }) {
   const { ensureAccessOrRedirect } = useVerifiedAccess();
+  const [, setLocation] = useLocation();
   const status = getTestStatusMeta(test.testActivityStatus, test.tag1);
   const canStart = !["upcoming", "scheduled"].includes((test.tag1 || "").toLowerCase());
   const [syllabusOpen, setSyllabusOpen] = useState(false);
@@ -425,12 +426,16 @@ function TestCard({ test, batchId }: { test: Test; batchId: string }) {
 
   const handleStart = () => {
     if (!ensureAccessOrRedirect()) return;
-    const url = `https://vidcloud.eu.org/start-test/?batch_id=${batchId}&test_id=${test._id}`;
-    const win = window.open("", "_blank");
-    if (win) {
-      win.document.write(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>${test.name}</title><style>*{margin:0;padding:0;box-sizing:border-box}html,body,iframe{width:100%;height:100%;border:none;display:block}</style></head><body><iframe src="${url}" allow="autoplay; fullscreen; encrypted-media" allowfullscreen></iframe></body></html>`);
-      win.document.close();
-    }
+    const tag = test.attempts > 0 ? "Reattempt" : "Start";
+    const params = new URLSearchParams({
+      batchId,
+      testId: test._id,
+      testSource: "BATCH_TEST_SERIES",
+      tag,
+      title: test.name || "Mock Test",
+      duration: String(test.maxDuration || 180),
+    });
+    setLocation(`/test?${params.toString()}`);
   };
 
   return (
@@ -683,7 +688,13 @@ export default function Batch() {
   const { data, isLoading, isError, refetch, error } = useBatchDetails(batchId!);
   const { enroll, unenroll, isEnrolled } = useEnrolledBatches();
   const [copied, setCopied] = useState(false);
-  const [activeTab, setActiveTab] = useState<BatchTab>("subjects");
+  const [activeTab, setActiveTab] = useState<BatchTab>(() => {
+    if (typeof window !== "undefined") {
+      const tab = new URLSearchParams(window.location.search).get("tab");
+      if (tab === "tests") return "tests";
+    }
+    return "subjects";
+  });
 
   const enrolled = isEnrolled(batchId!);
   const batchDetails = data?.data;
@@ -797,16 +808,6 @@ export default function Batch() {
             </Button>
           )}
 
-          {/* Calendar */}
-          <Link
-            href={`/batch/${batchId}/calendar`}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-border/60 bg-card text-muted-foreground hover:text-foreground hover:border-border text-sm font-medium transition-all"
-            title="View lecture calendar"
-          >
-            <CalendarDays className="w-4 h-4" />
-            <span className="hidden sm:inline">Calendar</span>
-          </Link>
-
           {/* Share */}
           <Button
             variant="outline"
@@ -871,19 +872,20 @@ export default function Batch() {
 
       {/* Subjects section */}
       {activeTab === "subjects" && (isLoading ? (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+        <div className="flex flex-col gap-3">
           {Array.from({ length: 6 }).map((_, i) => (
-            <div key={i} className="flex items-center gap-2.5 px-3 py-2.5 min-h-[60px] border border-border/50 rounded-xl bg-card">
-              <Skeleton className="w-9 h-9 rounded-[9px] flex-shrink-0" />
-              <div className="flex flex-col flex-1 gap-1.5 min-w-0">
-                <Skeleton className="h-4 w-3/4" />
-                <Skeleton className="h-3 w-1/2" />
+            <div key={i} className="flex items-center gap-4 px-4 py-3.5 rounded-[18px] border border-border/70 bg-card">
+              <Skeleton className="w-12 h-12 rounded-xl flex-shrink-0" />
+              <div className="flex flex-col flex-1 gap-2 min-w-0">
+                <Skeleton className="h-4 w-2/3" />
+                <Skeleton className="h-3 w-24" />
               </div>
+              <Skeleton className="w-5 h-5 rounded-full flex-shrink-0" />
             </div>
           ))}
         </div>
       ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-2.5">
+        <div className="flex flex-col gap-3">
           <AnimatePresence>
             {subjects.map((subject, index) => {
               const imageUrl = subject.imageId
@@ -896,6 +898,11 @@ export default function Batch() {
                     .filter(Boolean)
                     .join(", ")
                 : "";
+              const hasBy = /\bby\b/i.test(subject.subject || "");
+              const displayTitle = !hasBy && teacherNames
+                ? `${subject.subject} By ${teacherNames}`
+                : subject.subject;
+              const lectureTotal = subject.lectureCount || 0;
 
               return (
                 <motion.div
@@ -903,13 +910,12 @@ export default function Batch() {
                   initial={{ opacity: 0, y: 8 }}
                   animate={{ opacity: 1, y: 0 }}
                   transition={{ duration: 0.16, delay: Math.min(index * 0.025, 0.25) }}
-                  className="relative group bg-card rounded-xl border border-border/50 hover:border-primary/50 hover:bg-card/80 transition-all overflow-hidden"
                 >
                   <Link
                     href={`/batch/${batchId}/subject/${subject._id}`}
-                    className="flex items-center gap-2.5 px-3 py-2.5 min-h-[60px] cursor-pointer min-w-0"
+                    className="group flex items-center gap-4 px-4 py-3.5 rounded-[18px] bg-card border border-border/80 hover:border-primary hover:bg-card/90 focus-visible:outline-none focus-visible:border-primary transition-all duration-150 cursor-pointer min-w-0"
                   >
-                    <div className="relative w-9 h-9 sm:w-10 sm:h-10 rounded-[9px] bg-primary/10 overflow-hidden flex-shrink-0 flex items-center justify-center">
+                    <div className="relative w-12 h-12 rounded-xl bg-secondary border border-border/50 overflow-hidden flex-shrink-0 flex items-center justify-center">
                       {subject.imageId ? (
                         <LazyImage
                           src={imageUrl!}
@@ -918,29 +924,20 @@ export default function Batch() {
                           className="w-full h-full object-cover"
                         />
                       ) : (
-                        <BookOpen className="w-4 h-4 text-primary" />
+                        <BookOpen className="w-5 h-5 text-primary" />
                       )}
                     </div>
 
                     <div className="flex-1 min-w-0">
-                      <h3 className="font-semibold text-sm leading-tight truncate group-hover:text-primary transition-colors">
-                        {subject.subject}
+                      <h3 className="font-display text-[15.5px] sm:text-[17px] font-semibold leading-snug tracking-[-0.01em] text-foreground truncate group-hover:text-primary transition-colors">
+                        {displayTitle}
                       </h3>
-                      <div className="flex items-center gap-2.5 mt-1 text-xs text-muted-foreground min-w-0">
-                        {teacherNames && (
-                          <span className="inline-flex items-center gap-1 min-w-0 truncate">
-                            <User className="w-3 h-3 flex-shrink-0" />
-                            <span className="truncate">{teacherNames}</span>
-                          </span>
-                        )}
-                        <span className="inline-flex items-center gap-1 flex-shrink-0">
-                          <PlayCircle className="w-3 h-3 text-primary" />
-                          {subject.lectureCount || 0} Lectures
-                        </span>
-                      </div>
+                      <p className="text-[13px] text-muted-foreground mt-0.5 tabular-nums">
+                        {lectureTotal} {lectureTotal === 1 ? "lecture" : "lectures"}
+                      </p>
                     </div>
 
-                    <ChevronRight className="w-4 h-4 text-muted-foreground opacity-0 group-hover:opacity-100 transition-opacity flex-shrink-0" />
+                    <ArrowRight className="w-[18px] h-[18px] text-muted-foreground group-hover:text-primary group-hover:translate-x-0.5 transition-all flex-shrink-0" />
                   </Link>
                 </motion.div>
               );
@@ -948,7 +945,7 @@ export default function Batch() {
           </AnimatePresence>
 
           {subjects.length === 0 && (
-            <div className="col-span-full flex flex-col items-center justify-center p-12 bg-card rounded-xl border border-border/50">
+            <div className="flex flex-col items-center justify-center p-12 bg-card rounded-[18px] border border-border/60">
               <BookOpen className="w-12 h-12 text-muted-foreground mb-4" />
               <h3 className="text-xl font-bold">No Subjects Found</h3>
               <p className="text-muted-foreground">This batch currently has no published subjects.</p>

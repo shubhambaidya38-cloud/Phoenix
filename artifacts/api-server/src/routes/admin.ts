@@ -170,7 +170,7 @@ router.get("/settings-stream", (req, res) => {
   registerSettingsStreamClient(req, res);
 });
 
-router.get("/notifications", async (_req, res) => {
+router.get("/notifications", async (req, res) => {
   try {
     res.setHeader("Cache-Control", "no-store, no-cache, must-revalidate");
     const now = new Date();
@@ -185,8 +185,9 @@ router.get("/notifications", async (_req, res) => {
       )
       .orderBy(notificationsTable.createdAt);
     res.json(rows);
-  } catch {
-    res.status(500).json({ error: "Failed to fetch notifications" });
+  } catch (err) {
+    req.log?.warn?.({ err }, "Failed to fetch notifications; returning empty list");
+    res.json([]);
   }
 });
 
@@ -301,8 +302,9 @@ router.get("/settings/:key", async (req, res) => {
       .from(siteSettingsTable)
       .where(eq(siteSettingsTable.key, key));
     res.json(row ?? null);
-  } catch {
-    res.status(500).json({ error: "Failed to fetch setting" });
+  } catch (err) {
+    req.log?.warn?.({ err, key }, "Failed to fetch setting; returning null");
+    res.json(null);
   }
 });
 

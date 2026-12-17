@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useLocation } from "wouter";
 import { LivePlayer } from "@/components/LivePlayer";
 import { apiUrl } from "@/lib/apiUrl";
-import { decodePwMarco } from "@/lib/pwmarco";
+import { decodePwMarco, decryptPwMarcoV2 } from "@/lib/pwmarco";
 
 const PROXY_BASE = apiUrl("/api");
 
@@ -56,74 +56,75 @@ export default function LiveWatch() {
       setState({ kind: "loading", title, backUrl });
 
       let cancelled = false;
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 11_000);
+
       (async () => {
         try {
-          // 0. Try Own PW Token Resolver first
-          try {
-            const ownRes = await fetch(
-              `${PROXY_BASE}/own-stream-url?batchId=${encodeURIComponent(batchId)}&childId=${encodeURIComponent(videoId)}&videoId=${encodeURIComponent(videoId)}`
-            );
-            if (ownRes.ok) {
-              const ownJson = await ownRes.json();
-              if (!cancelled && ownJson?.success && ownJson?.url) {
-                setState({
-                  kind: "ready",
-                  stream: { streamUrl: ownJson.url, clearKeys: {}, title, backUrl },
-                });
-                return;
-              }
-            }
-          } catch {}
-
-          const res = await fetch(
-            `${PROXY_BASE}/pwmarco-stream-url?parentId=${encodeURIComponent(batchId)}&subjectId=${encodeURIComponent(subjectId)}&childId=${encodeURIComponent(videoId)}&urlType=penpencilvdo&videoId=${encodeURIComponent(videoId)}&topicId=${encodeURIComponent(topicId)}`
-          );
+          const qs = `?parentId=${encodeURIComponent(batchId)}&subjectId=${encodeURIComponent(subjectId)}&childId=${encodeURIComponent(videoId)}&urlType=penpencilvdo&videoId=${encodeURIComponent(videoId)}&topicId=${encodeURIComponent(topicId)}${title ? `&title=${encodeURIComponent(title)}` : ""}`;
+          const res = await fetch(`${PROXY_BASE}/pwmarco-stream-url${qs}`, {
+            signal: controller.signal,
+            cache: "no-store",
+          });
+          clearTimeout(timeoutId);
           if (!res.ok) throw new Error(`API error ${res.status}`);
           const json = await res.json();
 
           if (cancelled) return;
 
-          const pwMarcoOrigin = (typeof json?.baseUrl === "string" && json.baseUrl) || "https://pwmarco.xyz";
+          const pwMarcoOrigin = (typeof json?.baseUrl === "string" && json.baseUrl) || "https://web.pwmarco.xyz";
+          const normalizeUrl = (u: string) => (u.startsWith("/") ? `${pwMarcoOrigin}${u}` : u);
           let d = (json.data ?? json) as any;
+          let streamUrl = "";
+          let clearKeys: Record<string, string> = d?.clearKeys ?? {};
+
           if (json?.v === "1" && json?.d) {
             const decoded = decodePwMarco(json.d);
             if (decoded?.success && decoded?.data?.url) {
               d = decoded.data;
-              d.streamUrl = d.url.startsWith("/") ? `${pwMarcoOrigin}${d.url}` : d.url;
+              streamUrl = normalizeUrl(d.url);
+              clearKeys = d.clearKeys ?? clearKeys;
+            }
+          } else if (json?.n && json?.i && json?.d) {
+            const decrypted = await decryptPwMarcoV2(json);
+            if (decrypted?.src) {
+              streamUrl = normalizeUrl(decrypted.src);
+              clearKeys = decrypted.clearKeys ?? clearKeys;
             }
           }
 
-          let streamUrl = "";
-          let clearKeys: Record<string, string> = d.clearKeys ?? {};
-          
-          if (json?.v === "1" && json?.d) {
-            // It's a pwmarco stream, use the full URL with query params
-            streamUrl = d.streamUrl;
-          } else {
-            // Legacy / fallback handling for other APIs
-            const baseUrl = (d.streamUrl ?? d.url ?? d.directUrl ?? "").split("?")[0];
-            if (!baseUrl) throw new Error("No stream URL returned by API");
-            const signedQs = d.signedUrl ?? "";
-            streamUrl = signedQs ? `${baseUrl}${signedQs}` : baseUrl;
+          if (!streamUrl) {
+            const rawUrl = d?.streamUrl ?? d?.url ?? d?.directUrl ?? "";
+            if (!rawUrl) throw new Error("No stream URL returned by API");
+            const signedQs = typeof d?.signedUrl === "string" ? d.signedUrl : "";
+            streamUrl = signedQs && !rawUrl.includes("?")
+              ? `${rawUrl}${signedQs}`
+              : normalizeUrl(rawUrl);
           }
-          const resolvedTitle = d.topic || title;
+
+          const resolvedTitle = d?.topic || title;
 
           setState({
             kind: "ready",
             stream: { streamUrl, clearKeys, title: resolvedTitle, backUrl },
           });
         } catch (err: any) {
+          clearTimeout(timeoutId);
           if (!cancelled) {
             setState({
               kind: "error",
-              message: err?.message || "Failed to load live stream",
+              message: err?.name === "AbortError" ? "Live stream timed out. Please retry." : (err?.message || "Failed to load live stream"),
               backUrl,
             });
           }
         }
       })();
 
-      return () => { cancelled = true; };
+      return () => {
+        cancelled = true;
+        clearTimeout(timeoutId);
+        controller.abort();
+      };
     }
 
     /* ── Case 3: nothing useful provided ─────────────────────────────── */

@@ -7,6 +7,7 @@
 @theme inline {
   --font-sans: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
   --font-display: 'Outfit', sans-serif;
+  --font-serif: 'Playfair Display', Georgia, serif;
   --font-mono: 'JetBrains Mono', monospace;
 
   --color-background: var(--bg);
@@ -1209,7 +1210,7 @@ html.light-mode .enroll-btn {
   top: 0;
   left: 0;
   right: 0;
-  padding: 12px 14px;
+  padding: max(12px, env(safe-area-inset-top, 0px)) 14px 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1256,8 +1257,8 @@ html.light-mode .enroll-btn {
   bottom: 0;
   left: 0;
   right: 0;
-  padding: 10px 14px 14px;
-  background: linear-gradient(to top, rgba(0, 0, 0, 0.88), rgba(0, 0, 0, 0.35), transparent);
+  padding: 10px 14px max(14px, env(safe-area-inset-bottom, 0px));
+  background: linear-gradient(to top, rgba(0, 0, 0, 0.9), rgba(0, 0, 0, 0.42), transparent);
   z-index: 16;
   transition: opacity 0.3s ease;
 }
@@ -1341,6 +1342,7 @@ html.light-mode .enroll-btn {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 8px;
 }
 
 .vp-left-actions,
@@ -1364,6 +1366,7 @@ html.light-mode .enroll-btn {
   position: relative;
   font-size: 11px;
   font-weight: 700;
+  flex-shrink: 0;
   transition: transform 0.14s ease, background 0.14s ease;
 }
 
@@ -1375,6 +1378,24 @@ html.light-mode .enroll-btn {
 .vp-seek-btn {
   width: 40px;
   height: 40px;
+}
+
+@media (max-width: 640px) {
+  .vp-bottom-bar {
+    padding: 8px 10px max(12px, env(safe-area-inset-bottom, 0px));
+  }
+  .vp-left-actions,
+  .vp-right-actions {
+    gap: 4px;
+  }
+  .vp-ctrl-btn {
+    width: 34px;
+    height: 34px;
+  }
+  .vp-seek-btn {
+    width: 36px;
+    height: 36px;
+  }
 }
 
 .vp-lock-btn {

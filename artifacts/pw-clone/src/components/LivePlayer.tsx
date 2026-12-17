@@ -1,6 +1,20 @@
 import { useEffect, useRef, useState, useCallback } from "react";
 import { RefreshCw } from "lucide-react";
 import { NetworkPing } from "@/components/NetworkPing";
+import { buildVideoProxyUrl, isAlreadyProxiedUrl, refreshVideoProxyUrl } from "@/lib/videoProxyStore";
+
+function proxyLiveUrl(u: string): string {
+  if (!u || isAlreadyProxiedUrl(u)) return u;
+  if (
+    u.includes("cloudfront.net") ||
+    u.includes("pwmarco") ||
+    u.includes("/api/ls/") ||
+    u.includes("/recorded-stream/")
+  ) {
+    return buildVideoProxyUrl(u);
+  }
+  return u;
+}
 
 const ACCENT = "#e53935";       // red accent for LIVE
 const ACCENT_PURPLE = "#5a4bda";
@@ -259,17 +273,18 @@ export function LivePlayer({
           const BaseLoader = Hls.DefaultConfig.loader;
           class SignedLoader extends BaseLoader {
             load(context: any, config: any, callbacks: any) {
-              context.url = addSig(context.url ?? "");
+              context.url = proxyLiveUrl(addSig(context.url ?? ""));
               return super.load(context, config, callbacks);
             }
           }
 
+          await refreshVideoProxyUrl();
           const hls = new Hls({
             liveSyncDurationCount: 4,
             liveMaxLatencyDurationCount: 12,
             liveDurationInfinity: true,
-            maxBufferLength: 60,
-            maxMaxBufferLength: 120,
+            maxBufferLength: 30,
+            maxMaxBufferLength: 90,
             backBufferLength: 20,
             maxBufferHole: 0.5,
             startFragPrefetch: true,
@@ -286,7 +301,7 @@ export function LivePlayer({
           });
           hlsRef.current = hls;
 
-          hls.loadSource(streamUrl);
+          hls.loadSource(proxyLiveUrl(streamUrl));
           hls.attachMedia(video);
 
           await new Promise<void>((resolve, reject) => {
@@ -332,6 +347,7 @@ export function LivePlayer({
 
         shaka.polyfill.installAll();
 
+        await refreshVideoProxyUrl();
         const player = new shaka.Player();
         await player.attach(video);
         playerRef.current = player;
@@ -346,23 +362,31 @@ export function LivePlayer({
 
         player.configure({
           streaming: {
-            bufferingGoal: 60,
-            rebufferingGoal: 5,
+            bufferingGoal: 30,
+            rebufferingGoal: 2,
             bufferBehind: 30,
             safeSeekOffset: 3,
             stallEnabled: true,
             stallThreshold: 2,
             gapDetectionThreshold: 0.5,
             retryParameters: {
-              maxAttempts: 6,
+              maxAttempts: 5,
               baseDelay: 500,
               backoffFactor: 1.5,
-              fuzzFactor: 0.5,
-              timeout: 20000,
+              fuzzFactor: 0.4,
+              timeout: 12000,
             },
           },
           ...(Object.keys(shakaKeys).length > 0 ? { drm: { clearKeys: shakaKeys } } : {}),
         });
+
+        const netEngine = player.getNetworkingEngine();
+        if (netEngine) {
+          netEngine.registerRequestFilter((_type: number, request: any) => {
+            if (!request.uris || request.uris.length === 0) return;
+            request.uris = request.uris.map((u: string) => proxyLiveUrl(u));
+          });
+        }
 
         player.addEventListener("error", (event: Event) => {
           if (cancelled) return;
@@ -393,7 +417,7 @@ export function LivePlayer({
           setQualities(tracks);
         });
 
-        await player.load(streamUrl);
+        await player.load(proxyLiveUrl(streamUrl));
         if (cancelled) return;
 
         setStatus("ready");

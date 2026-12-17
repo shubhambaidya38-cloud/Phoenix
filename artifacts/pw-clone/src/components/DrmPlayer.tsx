@@ -60,6 +60,26 @@ function getStreamBasePrefix(rawUrl: string): string {
   return lastSlash > 0 ? clean.slice(0, lastSlash + 1) : clean;
 }
 
+function areDashPathsCompatible(loadedPrefix: string, activePrefix: string): boolean {
+  if (!loadedPrefix || !activePrefix) return false;
+  if (loadedPrefix === activePrefix) return true;
+  if (loadedPrefix.includes("/api/ls/") && activePrefix.includes("/api/ls/")) return true;
+  const uuidA = loadedPrefix.match(/\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\//)?.[1];
+  const uuidB = activePrefix.match(/\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\//)?.[1];
+  return Boolean(uuidA && uuidB && uuidA === uuidB);
+}
+
+function rewriteStreamBasePrefix(rawUrl: string, loadedPrefix: string, activePrefix: string): string {
+  if (!loadedPrefix || !activePrefix || loadedPrefix === activePrefix) return rawUrl;
+  if (rawUrl.startsWith(loadedPrefix)) {
+    return activePrefix + rawUrl.slice(loadedPrefix.length);
+  }
+  if (rawUrl.includes("/api/ls/") && activePrefix.includes("/api/ls/")) {
+    return rawUrl.replace(/https?:\/\/[^/]+\/api\/ls\/[^/]+\/|\/api\/ls\/[^/]+\//, activePrefix);
+  }
+  return rawUrl;
+}
+
 function extractCloudFrontExpiryMsClient(rawUrl: string): number | null {
   try {
     const u = new URL(rawUrl);
@@ -69,7 +89,7 @@ function extractCloudFrontExpiryMsClient(rawUrl: string): number | null {
     }
     const policyRaw = u.searchParams.get("Policy");
     if (policyRaw) {
-      const b64 = policyRaw.replace(/-/g, "+").replace(/~/g, "/").replace(/_/g, "=");
+      const b64 = policyRaw.replace(/-/g, "+").replace(/~/g, "/").replace(/_/g, "=").replace(/=+$/, "");
       const padded = b64 + "===".slice((b64.length + 3) % 4);
       const parsed = JSON.parse(atob(padded));
       const epochSec = Number(parsed?.Statement?.[0]?.Condition?.DateLessThan?.["AWS:EpochTime"]);
@@ -83,6 +103,12 @@ function extractCloudFrontExpiryMsClient(rawUrl: string): number | null {
   return null;
 }
 
+function normalizeEpochMs(raw: unknown): number | null {
+  const n = Number(raw || 0);
+  if (!Number.isFinite(n) || n <= 1_000_000_000) return null;
+  return n < 1_000_000_000_000 ? n * 1000 : n;
+}
+
 function computeStreamTiming(
   rawUrl: string,
   meta?: { expiresInMs?: number | null; refreshInMs?: number | null; signatureExpireAt?: number | null; signatureRefreshAt?: number | null; serverNow?: number | null }
@@ -93,6 +119,7 @@ function computeStreamTiming(
     rawUrl.includes("Policy=") ||
     rawUrl.includes("Expires=") ||
     rawUrl.includes("pwmarco") ||
+    rawUrl.includes("/api/ls/") ||
     rawUrl.includes("/recorded-stream/");
 
   let expiresInMs: number | null =
@@ -101,10 +128,10 @@ function computeStreamTiming(
       : null;
 
   if (expiresInMs === null) {
-    const serverNow = Number(meta?.serverNow || 0);
-    const skew = Number.isFinite(serverNow) && serverNow > 1_000_000_000_000 ? now - serverNow : 0;
-    const rawExp = Number(meta?.signatureExpireAt || 0);
-    if (Number.isFinite(rawExp) && rawExp > 1_000_000_000_000) {
+    const serverNow = normalizeEpochMs(meta?.serverNow);
+    const skew = serverNow ? now - serverNow : 0;
+    const rawExp = normalizeEpochMs(meta?.signatureExpireAt);
+    if (rawExp) {
       expiresInMs = Math.max(0, rawExp + skew - now);
     }
   }
@@ -117,7 +144,7 @@ function computeStreamTiming(
   }
 
   if (expiresInMs === null) {
-    expiresInMs = isExpiring ? 90_000 : 30 * 60_000;
+    expiresInMs = rawUrl.includes("/api/ls/") ? 60_000 : isExpiring ? 90_000 : 30 * 60_000;
   }
 
   let refreshInMs: number | null =
@@ -126,10 +153,10 @@ function computeStreamTiming(
       : null;
 
   if (refreshInMs === null) {
-    const serverNow = Number(meta?.serverNow || 0);
-    const skew = Number.isFinite(serverNow) && serverNow > 1_000_000_000_000 ? now - serverNow : 0;
-    const rawRef = Number(meta?.signatureRefreshAt || 0);
-    if (Number.isFinite(rawRef) && rawRef > 1_000_000_000_000) {
+    const serverNow = normalizeEpochMs(meta?.serverNow);
+    const skew = serverNow ? now - serverNow : 0;
+    const rawRef = normalizeEpochMs(meta?.signatureRefreshAt);
+    if (rawRef) {
       const candidate = rawRef + skew - now + 2_500;
       if (candidate > 5_000 && candidate < expiresInMs - 10_000) {
         refreshInMs = candidate;
@@ -140,13 +167,13 @@ function computeStreamTiming(
   if (refreshInMs === null) {
     refreshInMs =
       expiresInMs <= 5 * 60_000
-        ? Math.max(8_000, Math.min(92_000, expiresInMs - 28_000))
+        ? Math.max(6_000, Math.min(92_000, expiresInMs - 28_000))
         : Math.max(60_000, expiresInMs - 60_000);
   }
 
   return {
     expiresAt: now + expiresInMs,
-    refreshAt: now + Math.min(refreshInMs, Math.max(8_000, expiresInMs - 15_000)),
+    refreshAt: now + Math.min(refreshInMs, Math.max(6_000, expiresInMs - 22_000)),
     isExpiring: isExpiring || expiresInMs < 20 * 60_000,
   };
 }
@@ -164,6 +191,7 @@ function proxyUrl(
   }
   const isMarco =
     u.includes("/recorded-stream/") ||
+    u.includes("/api/ls/") ||
     u.includes("pwmarco") ||
     Boolean(opts?.pwMarcoOrigin && u.startsWith(opts.pwMarcoOrigin));
   if (isMarco) {
@@ -203,6 +231,14 @@ function extractYouTubeEmbedUrl(rawUrl: string): string | null {
   return null;
 }
 
+function extractYouTubeFromPoster(posterUrl?: string): string | null {
+  if (!posterUrl) return null;
+  const m = posterUrl.match(/i\.ytimg\.com\/vi(?:_webp)?\/([A-Za-z0-9_-]{6,})\//i);
+  return m?.[1]
+    ? `https://www.youtube.com/embed/${encodeURIComponent(m[1])}?autoplay=1&rel=0`
+    : null;
+}
+
 interface DrmCache {
   hlsUrl: string;
   clearKeys?: Record<string, string>;
@@ -211,6 +247,7 @@ interface DrmCache {
   sessionCookie?: string;
   pwMarcoOrigin?: string;
   container?: string;
+  source?: string;
   expiresAt?: number;
   refreshAt?: number;
   isExpiring?: boolean;
@@ -277,6 +314,14 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
 }, ref) => {
   const { config: siteConfig } = useSiteConfig();
   const telegramChannelUrl = (siteConfig?.community?.telegramUrl || "").trim();
+  const titleRef = useRef(title || "");
+  const posterRef = useRef(poster || "");
+  useEffect(() => {
+    titleRef.current = title || "";
+  }, [title]);
+  useEffect(() => {
+    posterRef.current = poster || "";
+  }, [poster]);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const playerRef = useRef<any>(null);
@@ -300,6 +345,19 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
   const refreshInFlightRef = useRef<Promise<boolean> | null>(null);
   const lastRefreshSuccessAtRef = useRef(0);
   const hlsNetErrCountRef = useRef<{ count: number; since: number }>({ count: 0, since: 0 });
+  const pendingSwitchStreamRef = useRef<{
+    hlsUrl: string;
+    clearKeys?: Record<string, string>;
+    licenseUrl?: string;
+    licenseToken?: string;
+    sessionCookie?: string;
+    pwMarcoOrigin?: string;
+    container?: string;
+    source?: string;
+    expiresAt: number;
+    refreshAt: number;
+    isExpiring: boolean;
+  } | null>(null);
   const activeStreamRef = useRef<{
     hlsUrl: string;
     queryParams: string;
@@ -309,6 +367,8 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
     sessionCookie?: string;
     pwMarcoOrigin?: string;
     container?: string;
+    source?: string;
+    loadedBasePrefix: string;
     basePrefix: string;
     expiresAt: number;
     refreshAt: number;
@@ -675,12 +735,6 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
   }, [lectureKey, batchId, childId, useEmbedPlayer, useTelegramPlayer, enterWithGameFirst, forceStopSnake]);
 
   useEffect(() => {
-    if (attempt > 0) {
-      hasStartedOnceRef.current = false;
-    }
-  }, [attempt]);
-
-  useEffect(() => {
     if (status === "error") {
       forceStopSnake();
       hideDisturbanceLoader();
@@ -706,8 +760,27 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
     return undefined;
   }, [status, attempt]);
 
-  const scheduleRecovery = useCallback((message: string, opts?: { forceRefresh?: boolean }) => {
+  const getBufferedRunwaySec = useCallback((video: HTMLVideoElement | null): number => {
+    if (!video || !video.buffered || video.buffered.length === 0) return 0;
+    const t = video.currentTime || 0;
+    for (let i = 0; i < video.buffered.length; i++) {
+      const start = video.buffered.start(i);
+      const end = video.buffered.end(i);
+      if (t >= start - 0.5 && t <= end) {
+        return Math.max(0, end - t);
+      }
+    }
+    return Math.max(0, video.buffered.end(video.buffered.length - 1) - t);
+  }, []);
+
+  const scheduleRecovery = useCallback((message: string, opts?: { forceRefresh?: boolean; bypassRunwayCheck?: boolean }) => {
     const v = videoRef.current;
+    const runway = getBufferedRunwaySec(v);
+    if (!opts?.bypassRunwayCheck && v && !v.paused && runway > 4 && hasStartedOnceRef.current) {
+      // Video still has buffered runway and is playing smoothly — do not interrupt playback
+      return;
+    }
+
     if (v && Number.isFinite(v.currentTime) && v.currentTime > 1) {
       pendingResumeTimeRef.current = v.currentTime;
       saveResumeProgress(childId, v.currentTime, v.duration);
@@ -729,257 +802,232 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
     }
     const delay = Math.min(1000 * (recoveryAttemptsRef.current + 1), 4000);
     recoveryAttemptsRef.current += 1;
-    setStatusMsg(`Refreshing stream signature…`);
-    setStatus("loading");
+    if (!hasStartedOnceRef.current) {
+      setStatusMsg(`Refreshing stream signature…`);
+      setStatus("loading");
+    }
     reconnectTimerRef.current = setTimeout(() => {
       reconnectTimerRef.current = null;
       setAttempt((current) => current + 1);
     }, delay);
-  }, [batchId, subjectId, childId]);
+  }, [batchId, subjectId, childId, getBufferedRunwaySec]);
 
-  const resolveStreamSource = useCallback(async (forceRefresh: boolean): Promise<DrmCache> => {
-    let videoUrl: string | undefined;
-    let pwMarcoSessionCookie: string | undefined;
-    let pwMarcoOriginResolved: string | undefined;
-    let streamContainer: string | undefined;
-    let resolvedClearKeys: Record<string, string> | undefined;
-    let timingMeta: {
-      expiresInMs?: number | null;
-      refreshInMs?: number | null;
-      signatureExpireAt?: number | null;
-      signatureRefreshAt?: number | null;
-      serverNow?: number | null;
-    } = {};
+  const resolveStreamSource = useCallback(async (forceRefresh: boolean, preferredSource?: string): Promise<DrmCache> => {
+    type ResolvedStreamCandidate = {
+      videoUrl: string;
+      sessionCookie?: string;
+      pwMarcoOrigin?: string;
+      streamContainer?: string;
+      source?: string;
+      clearKeys?: Record<string, string>;
+      timingMeta?: {
+        expiresInMs?: number | null;
+        refreshInMs?: number | null;
+        signatureExpireAt?: number | null;
+        signatureRefreshAt?: number | null;
+        serverNow?: number | null;
+      };
+    };
 
-    const refreshQs = forceRefresh ? "&refresh=1" : "";
+    const normalizeMarcoUrl = (rawUrl: string) =>
+      rawUrl.startsWith("/") ? `https://web.pwmarco.xyz${rawUrl}` : rawUrl;
 
-    // 0. Primary: PW Marco v2 primary-stream API (Default & Fast)
-    try {
-      const primQs = `?batchId=${encodeURIComponent(batchId)}&subjectId=${encodeURIComponent(subjectId)}&childId=${encodeURIComponent(childId)}&lectureId=${encodeURIComponent(childId)}&scheduleId=${encodeURIComponent(childId)}&altLectureId=${refreshQs}`;
+    // Fast path for explicit YouTube lectures with a YouTube poster thumbnail
+    if (videoType?.toLowerCase() === "youtube") {
+      const ytFromPoster = extractYouTubeFromPoster(posterRef.current);
+      if (ytFromPoster) {
+        const timing = computeStreamTiming(ytFromPoster);
+        return { hlsUrl: ytFromPoster, ...timing };
+      }
+    }
+
+    const fetchWithTimeout = async (url: string, ms: number) => {
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 30000);
-      const primRes = await fetch(`${PROXY_BASE}/pwmarco-primary-stream${primQs}`, {
-        signal: controller.signal,
-        cache: "no-store",
-      });
-      clearTimeout(timeoutId);
+      const timeoutId = setTimeout(() => controller.abort(), ms);
+      try {
+        return await fetch(url, { signal: controller.signal, cache: "no-store" });
+      } finally {
+        clearTimeout(timeoutId);
+      }
+    };
 
+    let resolved: ResolvedStreamCandidate | null = null;
+    const refreshQs = forceRefresh ? "&refresh=1" : "";
+    const prefQs = preferredSource ? `&preferredSource=${encodeURIComponent(preferredSource)}` : "";
+    const encodedTitle = titleRef.current ? `&title=${encodeURIComponent(titleRef.current)}` : "";
+
+    // 1. Primary fast parallel endpoint (backend races own-tokens + lecture-stream + dynamic resolvers + learnbyakp)
+    try {
+      const primQs = `?batchId=${encodeURIComponent(batchId)}&subjectId=${encodeURIComponent(subjectId)}&childId=${encodeURIComponent(childId)}&lectureId=${encodeURIComponent(childId)}&scheduleId=${encodeURIComponent(childId)}${encodedTitle}${refreshQs}${prefQs}`;
+      const primRes = await fetchWithTimeout(`${PROXY_BASE}/pwmarco-primary-stream${primQs}`, 16_000);
       if (primRes.ok) {
         const primData = await primRes.json();
         const sessionCookie = typeof primData?.sessionCookie === "string" ? primData.sessionCookie : undefined;
-        const normalizeMarcoUrl = (rawUrl: string) =>
-          rawUrl.startsWith("/") ? `https://web.pwmarco.xyz${rawUrl}` : rawUrl;
-
         if (primData?.data?.url) {
-          videoUrl = normalizeMarcoUrl(primData.data.url);
-          pwMarcoSessionCookie = sessionCookie;
-          streamContainer = primData.data.format || "hls";
-          if (primData.data.clearKeys) resolvedClearKeys = primData.data.clearKeys;
           const rawInner = primData?.raw?.data ?? primData?.raw;
-          timingMeta = {
-            expiresInMs: primData.data.expiresInMs ?? null,
-            refreshInMs: primData.data.refreshInMs ?? null,
-            signatureExpireAt:
-              primData.data.signatureExpireAt ??
-              primData.data.expiresAt ??
-              rawInner?.signatureExpireAt ??
-              null,
-            signatureRefreshAt:
-              primData.data.signatureRefreshAt ?? rawInner?.signatureRefreshAt ?? null,
-            serverNow: primData.data.serverNow ?? rawInner?.serverNow ?? null,
+          resolved = {
+            videoUrl: normalizeMarcoUrl(primData.data.url),
+            sessionCookie,
+            streamContainer: primData.data.format || "hls",
+            source: typeof primData.data.source === "string" ? primData.data.source : undefined,
+            clearKeys: primData.data.clearKeys,
+            timingMeta: {
+              expiresInMs: primData.data.expiresInMs ?? null,
+              refreshInMs: primData.data.refreshInMs ?? null,
+              signatureExpireAt:
+                primData.data.signatureExpireAt ??
+                primData.data.expiresAt ??
+                rawInner?.signatureExpireAt ??
+                null,
+              signatureRefreshAt:
+                primData.data.signatureRefreshAt ?? rawInner?.signatureRefreshAt ?? null,
+              serverNow: primData.data.serverNow ?? rawInner?.serverNow ?? null,
+            },
           };
         } else if (primData?.n && primData?.i && primData?.d) {
           const decrypted = await decryptPwMarcoV2(primData);
           if (decrypted?.src) {
-            videoUrl = normalizeMarcoUrl(decrypted.src);
-            pwMarcoSessionCookie = sessionCookie;
-            streamContainer = decrypted.format || "hls";
-            if (decrypted.clearKeys) resolvedClearKeys = decrypted.clearKeys;
+            resolved = {
+              videoUrl: normalizeMarcoUrl(decrypted.src),
+              sessionCookie,
+              streamContainer: decrypted.format || "hls",
+              clearKeys: decrypted.clearKeys,
+            };
           }
         }
       }
     } catch (e) {
-      console.warn("pwmarco-primary-stream failed, trying fallbacks", e);
+      console.warn("pwmarco-primary-stream failed, racing fallbacks", e);
     }
 
-    // 1. Fallback to legacy pwmarco API
-    if (!videoUrl) {
+    // 2. Fast parallel backup race (6.5s max) if primary failed
+    if (!resolved) {
+      const raceFallback = async (
+        fn: () => Promise<ResolvedStreamCandidate | null>,
+      ): Promise<ResolvedStreamCandidate> => {
+        const out = await fn();
+        if (!out?.videoUrl) throw new Error("No stream candidate");
+        const isDashCandidate =
+          String(out.streamContainer || "").toLowerCase() === "dash" ||
+          out.videoUrl.toLowerCase().includes(".mpd");
+        if (
+          isDashCandidate &&
+          (!out.clearKeys || Object.keys(out.clearKeys).length === 0)
+        ) {
+          throw new Error("DASH candidate missing clearKeys");
+        }
+        return out;
+      };
+
+      const apiEndpoint = videoType === "live" ? "/pwmarco-stream-url" : "/pwmarco-video-url";
+      const legacyQs = videoType === "live"
+        ? `?parentId=${encodeURIComponent(batchId)}&subjectId=${encodeURIComponent(subjectId)}&childId=${encodeURIComponent(childId)}&urlType=penpencilvdo&videoId=${encodeURIComponent(childId)}&topicId=${encodeURIComponent(topicId || childId)}${encodedTitle}${refreshQs}`
+        : `?batchId=${encodeURIComponent(batchId)}&childId=${encodeURIComponent(childId)}&subjectId=${encodeURIComponent(subjectId)}&urlType=penpencilvdo&videoId=${encodeURIComponent(childId)}&topicId=${encodeURIComponent(topicId || childId)}${encodedTitle}${refreshQs}`;
+
       try {
-        const apiEndpoint = videoType === "live" ? "/pwmarco-stream-url" : "/pwmarco-video-url";
-        const qs = videoType === "live"
-          ? `?parentId=${encodeURIComponent(batchId)}&subjectId=${encodeURIComponent(subjectId)}&childId=${encodeURIComponent(childId)}&urlType=penpencilvdo&videoId=${encodeURIComponent(childId)}&topicId=${encodeURIComponent(topicId || childId)}${refreshQs}`
-          : `?batchId=${encodeURIComponent(batchId)}&childId=${encodeURIComponent(childId)}&subjectId=${encodeURIComponent(subjectId)}&urlType=penpencilvdo&videoId=${encodeURIComponent(childId)}&topicId=${encodeURIComponent(topicId || childId)}${refreshQs}`;
-
-        const controller = new AbortController();
-        const timeoutId = setTimeout(() => controller.abort(), 30000);
-        const pwMarcoRes = await fetch(`${PROXY_BASE}${apiEndpoint}${qs}`, {
-          signal: controller.signal,
-          cache: "no-store",
-        });
-        clearTimeout(timeoutId);
-        if (pwMarcoRes.ok) {
-          const data = await pwMarcoRes.json();
-          const sessionCookie = typeof data?.sessionCookie === "string" ? data.sessionCookie : undefined;
-          const normalizeMarcoUrl = (rawUrl: string) =>
-            rawUrl.startsWith("/") ? `https://web.pwmarco.xyz${rawUrl}` : rawUrl;
-
-          if (data?.data?.url) {
-            videoUrl = normalizeMarcoUrl(data.data.url);
-            pwMarcoSessionCookie = sessionCookie;
-            streamContainer = data.data.video_container || data.data.format;
-            if (data.data.clearKeys) resolvedClearKeys = data.data.clearKeys;
-          } else if (data?.v === "1" && data?.d) {
-            const decoded = decodePwMarco(data.d);
-            if (decoded?.success && decoded?.data?.url && !decoded.data.url.includes("ForBiggerBlazes") && !decoded.data.url.includes("sample")) {
-              videoUrl = normalizeMarcoUrl(decoded.data.url);
-              pwMarcoSessionCookie = sessionCookie;
-              streamContainer = decoded.data.video_container;
-              if (decoded.data.clearKeys) resolvedClearKeys = decoded.data.clearKeys;
+        resolved = await Promise.any([
+          raceFallback(async () => {
+            const pwMarcoRes = await fetchWithTimeout(`${PROXY_BASE}${apiEndpoint}${legacyQs}`, 6_500);
+            if (!pwMarcoRes.ok) return null;
+            const data = await pwMarcoRes.json();
+            const sessionCookie = typeof data?.sessionCookie === "string" ? data.sessionCookie : undefined;
+            if (data?.data?.url) {
+              return {
+                videoUrl: normalizeMarcoUrl(data.data.url),
+                sessionCookie,
+                streamContainer: data.data.video_container || data.data.format,
+                clearKeys: data.data.clearKeys,
+                timingMeta: {
+                  expiresInMs: data.data.expiresInMs ?? null,
+                  refreshInMs: data.data.refreshInMs ?? null,
+                  signatureExpireAt: data.data.signatureExpireAt ?? data.data.expiresAt ?? null,
+                  signatureRefreshAt: data.data.signatureRefreshAt ?? null,
+                },
+              };
             }
-          } else if (data?.n && data?.i && data?.d) {
-            const decrypted = await decryptPwMarcoV2(data);
-            if (decrypted?.src) {
-              videoUrl = normalizeMarcoUrl(decrypted.src);
-              pwMarcoSessionCookie = sessionCookie;
-              streamContainer = decrypted.format || "hls";
-              if (decrypted.clearKeys) resolvedClearKeys = decrypted.clearKeys;
+            if (data?.v === "1" && data?.d) {
+              const decoded = decodePwMarco(data.d);
+              if (decoded?.success && decoded?.data?.url && !decoded.data.url.includes("ForBiggerBlazes") && !decoded.data.url.includes("sample")) {
+                return {
+                  videoUrl: normalizeMarcoUrl(decoded.data.url),
+                  sessionCookie,
+                  streamContainer: decoded.data.video_container,
+                  clearKeys: decoded.data.clearKeys,
+                };
+              }
             }
-          }
-        }
-      } catch (e) {
-        console.warn("pwmarco fetch failed, trying fallbacks", e);
+            if (data?.n && data?.i && data?.d) {
+              const decrypted = await decryptPwMarcoV2(data);
+              if (decrypted?.src) {
+                return {
+                  videoUrl: normalizeMarcoUrl(decrypted.src),
+                  sessionCookie,
+                  streamContainer: decrypted.format || "hls",
+                  clearKeys: decrypted.clearKeys,
+                };
+              }
+            }
+            return null;
+          }),
+          raceFallback(async () => {
+            const pvRes = await fetchWithTimeout(`${PROXY_BASE}/pw-video/${encodeURIComponent(childId)}`, 5_500);
+            if (!pvRes.ok) return null;
+            const pvData = await pvRes.json();
+            const url = pvData?.data?.videoUrl || pvData?.data?.url;
+            return url ? { videoUrl: url, clearKeys: pvData?.data?.clearKeys } : null;
+          }),
+          raceFallback(async () => {
+            const slidesRes = await fetchWithTimeout(
+              `${PW_API}/v1/batches/${batchId}/subject/${subjectId}/schedule/${childId}/slides`,
+              4_500,
+            );
+            if (!slidesRes.ok) return null;
+            const slidesData = await slidesRes.json();
+            const url = slidesData?.data?.url;
+            return url ? { videoUrl: url } : null;
+          }),
+          raceFallback(async () => {
+            const videoRes = await fetchWithTimeout(
+              `${PW_API}/v1/videos/${encodeURIComponent(childId)}`,
+              4_500,
+            );
+            if (!videoRes.ok) return null;
+            const videoData = await videoRes.json();
+            const url = videoData?.data?.videoUrl;
+            return url ? { videoUrl: url } : null;
+          }),
+        ]);
+      } catch {
+        resolved = null;
       }
     }
 
-    // 2. Try Own Self-Hosted PW Token Resolver
-    if (!videoUrl) {
-      try {
-        const ownController = new AbortController();
-        const ownTimeout = setTimeout(() => ownController.abort(), 8000);
-        const ownRes = await fetch(
-          `${PROXY_BASE}/own-stream-url?batchId=${encodeURIComponent(batchId)}&childId=${encodeURIComponent(childId)}&videoId=${encodeURIComponent(childId)}${refreshQs}`,
-          { signal: ownController.signal, cache: "no-store" }
-        );
-        clearTimeout(ownTimeout);
-        if (ownRes.ok) {
-          const ownData = await ownRes.json();
-          if (ownData?.success && typeof ownData?.url === "string" && ownData.url) {
-            videoUrl = ownData.url;
-            streamContainer = typeof ownData.container === "string" ? ownData.container : undefined;
-            timingMeta = {
-              expiresInMs: ownData.expiresInMs ?? null,
-              refreshInMs: ownData.refreshInMs ?? null,
-              signatureExpireAt: ownData.expiresAt ?? null,
-            };
-          }
-        }
-      } catch (e) {
-        console.warn("own-stream-url failed, trying fallbacks", e);
+    // 3. Fallback to YouTube embed if poster identifies a YouTube video ID
+    if (!resolved) {
+      const ytFallback = extractYouTubeFromPoster(posterRef.current);
+      if (ytFallback) {
+        resolved = { videoUrl: ytFallback };
       }
     }
 
-    // 3. Try our stream resolver (decrypts CloudFront signatures and ClearKeys)
-    if (!videoUrl) {
-      try {
-        const resRes = await fetch(`${PROXY_BASE}/resolve-stream?batchId=${encodeURIComponent(batchId)}&subjectId=${encodeURIComponent(subjectId)}&videoId=${encodeURIComponent(childId)}`);
-        if (resRes.ok) {
-          const resData = await resRes.json();
-          if (resData.success && resData.streamUrl) {
-            videoUrl = resData.streamUrl;
-            if (resData.clearKeys) resolvedClearKeys = resData.clearKeys;
-          }
-        }
-      } catch (e) {
-        console.warn("resolve-stream fetch failed", e);
-      }
-    }
+    if (!resolved?.videoUrl) throw new Error("No video URL available in video details");
 
-    // 4. Try learnbyakp API
-    if (!videoUrl) {
-      try {
-        const akpRes = await fetch(`${PROXY_BASE}/akp-video-url?batchId=${encodeURIComponent(batchId)}&subjectId=${encodeURIComponent(subjectId)}&childId=${encodeURIComponent(childId)}`);
-        if (akpRes.ok) {
-          const akpData = await akpRes.json();
-          if (akpData?.url || akpData?.directUrl || akpData?.streamUrl) {
-            videoUrl = akpData.url || akpData.directUrl || akpData.streamUrl;
-            if (akpData.clearKeys) resolvedClearKeys = akpData.clearKeys;
-          }
-        }
-      } catch (e) {
-        console.warn("akp-video-url fetch failed", e);
-      }
-    }
-
-    // 5. Try vidcloud-stream extractor
-    if (!videoUrl) {
-      try {
-        const vcRes = await fetch(`${PROXY_BASE}/vidcloud-stream?batchId=${encodeURIComponent(batchId)}&subjectId=${encodeURIComponent(subjectId)}&videoId=${encodeURIComponent(childId)}`);
-        if (vcRes.ok) {
-          const vcData = await vcRes.json();
-          if (vcData.urls && vcData.urls.length > 0) {
-            const signed = (vcData.urls as string[]).find(u => u.includes("Policy=") || u.includes("Signature="));
-            videoUrl = signed || vcData.urls[0];
-          }
-        }
-      } catch (e) {
-        console.warn("vidcloud-stream fetch failed", e);
-      }
-    }
-
-    // 6. Try server-side pw-video endpoint
-    if (!videoUrl) {
-      try {
-        const pvRes = await fetch(`${PROXY_BASE}/pw-video/${encodeURIComponent(childId)}`);
-        if (pvRes.ok) {
-          const pvData = await pvRes.json();
-          videoUrl = pvData?.data?.videoUrl || pvData?.data?.url;
-        }
-      } catch { }
-    }
-
-    // 7. Fallback to slides API
-    if (!videoUrl) {
-      try {
-        const slidesRes = await fetch(
-          `${PW_API}/v1/batches/${batchId}/subject/${subjectId}/schedule/${childId}/slides`
-        );
-        if (slidesRes.ok) {
-          const slidesData = await slidesRes.json();
-          videoUrl = slidesData?.data?.url;
-        }
-      } catch { }
-    }
-
-    // 8. Fallback to videos API
-    if (!videoUrl) {
-      try {
-        const videoRes = await fetch(
-          `${PW_API}/v1/videos/${encodeURIComponent(childId)}`
-        );
-        if (videoRes.ok) {
-          const videoData = await videoRes.json();
-          videoUrl = videoData?.data?.videoUrl;
-        }
-      } catch { }
-    }
-
-    if (!videoUrl) throw new Error("No video URL available in video details");
-
-    const uuidMatch = videoUrl.match(/\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\//);
-    let hlsUrl = videoUrl;
-    if (uuidMatch && videoUrl.includes("pimaxer")) {
+    const uuidMatch = resolved.videoUrl.match(/\/([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})\//);
+    let hlsUrl = resolved.videoUrl;
+    if (uuidMatch && resolved.videoUrl.includes("pimaxer")) {
       const uuid = uuidMatch[1];
       hlsUrl = `https://stream.srv-1.pimaxer.in/${uuid}/master.m3u8`;
     }
 
-    const timing = computeStreamTiming(hlsUrl, timingMeta);
+    const timing = computeStreamTiming(hlsUrl, resolved.timingMeta || {});
 
     return {
       hlsUrl,
-      clearKeys: resolvedClearKeys,
-      sessionCookie: pwMarcoSessionCookie,
-      pwMarcoOrigin: pwMarcoOriginResolved,
-      container: streamContainer,
+      clearKeys: resolved.clearKeys,
+      sessionCookie: resolved.sessionCookie,
+      pwMarcoOrigin: resolved.pwMarcoOrigin,
+      container: resolved.streamContainer,
+      source: resolved.source,
       expiresAt: timing.expiresAt,
       refreshAt: timing.refreshAt,
       isExpiring: timing.isExpiring,
@@ -988,20 +1036,20 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
 
   const scheduleProactiveRefreshRef = useRef<() => void>(() => {});
 
-  const refreshActiveStream = useCallback(async (force = false): Promise<boolean> => {
+  const refreshActiveStream = useCallback(async (force = false, bypassThrottle = false): Promise<boolean> => {
     const current = activeStreamRef.current;
     if (!current || current.isCustom) return false;
     if (refreshInFlightRef.current) return refreshInFlightRef.current;
 
     const now = Date.now();
     if (!force && now < current.refreshAt) return true;
-    if (force && now - lastRefreshSuccessAtRef.current < 8_000 && now < current.expiresAt - 25_000) {
+    if (force && !bypassThrottle && now - lastRefreshSuccessAtRef.current < 8_000 && now < current.expiresAt - 25_000) {
       return true;
     }
 
     const promise = (async (): Promise<boolean> => {
       try {
-        const fresh = await resolveStreamSource(true);
+        const fresh = await resolveStreamSource(true, current.source);
         if (!fresh?.hlsUrl) return false;
 
         const prev = activeStreamRef.current;
@@ -1011,23 +1059,22 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
           ? fresh.hlsUrl.substring(fresh.hlsUrl.indexOf("?"))
           : "";
         const newBasePrefix = getStreamBasePrefix(fresh.hlsUrl);
+        const canHotSwap = areDashPathsCompatible(prev.loadedBasePrefix, newBasePrefix);
 
-        // If upstream briefly fell back to a non-CloudFront proxy while our CloudFront stream
-        // still has valid lifetime OR >10s of already-buffered runway, keep playing smoothly and retry quickly.
+        // If upstream briefly fell back to a non-compatible proxy while our CloudFront stream
+        // still has valid lifetime OR >6s of already-buffered runway, keep playing smoothly and retry calmly.
         const vNow = videoRef.current;
-        const bufferedRunwaySec =
-          vNow && vNow.buffered.length > 0
-            ? Math.max(0, vNow.buffered.end(vNow.buffered.length - 1) - (vNow.currentTime || 0))
-            : 0;
+        const bufferedRunwaySec = getBufferedRunwaySec(vNow);
         const switchedAwayFromCloudFront =
+          !canHotSwap &&
           prev.hlsUrl.includes("cloudfront.net") &&
           !fresh.hlsUrl.includes("cloudfront.net") &&
-          (prev.expiresAt > Date.now() + 6_000 || bufferedRunwaySec > 10);
+          (prev.expiresAt > Date.now() + 6_000 || bufferedRunwaySec > 6);
         if (switchedAwayFromCloudFront) {
           if (proactiveRefreshTimerRef.current) clearTimeout(proactiveRefreshTimerRef.current);
           proactiveRefreshTimerRef.current = setTimeout(() => {
             refreshActiveStream(true).catch(() => {});
-          }, 3_500);
+          }, 8_000);
           return false;
         }
 
@@ -1040,8 +1087,38 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
 
         const nextExpiresAt = fresh.expiresAt ?? nextTiming.expiresAt;
         const nextRefreshAt = fresh.refreshAt ?? nextTiming.refreshAt;
+
+        if (!canHotSwap) {
+          // Incompatible CDN host or container path: store as standby fallback so current
+          // buffer keeps playing uninterrupted, and switch cleanly if current stream fails.
+          pendingSwitchStreamRef.current = {
+            hlsUrl: fresh.hlsUrl,
+            clearKeys: fresh.clearKeys ?? prev.clearKeys,
+            licenseUrl: fresh.licenseUrl ?? prev.licenseUrl,
+            licenseToken: fresh.licenseToken ?? prev.licenseToken,
+            sessionCookie: fresh.sessionCookie ?? prev.sessionCookie,
+            pwMarcoOrigin: fresh.pwMarcoOrigin ?? prev.pwMarcoOrigin,
+            container: fresh.container ?? prev.container,
+            source: fresh.source ?? prev.source,
+            expiresAt: nextExpiresAt,
+            refreshAt: nextRefreshAt,
+            isExpiring: fresh.isExpiring ?? nextTiming.isExpiring,
+          };
+          activeStreamRef.current = {
+            ...prev,
+            refreshAt:
+              prev.expiresAt <= Date.now() + 5_000
+                ? Date.now() + 10_000
+                : Math.max(nextRefreshAt, Date.now() + 20_000),
+          };
+          scheduleProactiveRefreshRef.current();
+          return true;
+        }
+
+        pendingSwitchStreamRef.current = null;
         const signatureDidRotate =
-          (newQueryParams && newQueryParams !== prev.queryParams) ||
+          newBasePrefix !== prev.basePrefix ||
+          (Boolean(newQueryParams) && newQueryParams !== prev.queryParams) ||
           nextExpiresAt > prev.expiresAt + 5_000;
 
         activeStreamRef.current = {
@@ -1052,11 +1129,13 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
           sessionCookie: fresh.sessionCookie ?? prev.sessionCookie,
           pwMarcoOrigin: fresh.pwMarcoOrigin ?? prev.pwMarcoOrigin,
           container: fresh.container ?? prev.container,
+          source: fresh.source ?? prev.source,
+          // loadedBasePrefix stays bound to the initially-loaded manifest BaseURL
           basePrefix: newBasePrefix,
           expiresAt: nextExpiresAt,
           refreshAt: signatureDidRotate
             ? nextRefreshAt
-            : Math.min(nextRefreshAt, Date.now() + 4_000),
+            : Math.max(nextRefreshAt, Date.now() + 20_000),
           isExpiring: fresh.isExpiring ?? nextTiming.isExpiring,
         };
         currentVideoUrlRef.current = fresh.hlsUrl;
@@ -1065,36 +1144,6 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
           hlsNetErrCountRef.current = { count: 0, since: 0 };
         } else {
           lastRefreshSuccessAtRef.current = 0;
-        }
-
-        // If the upstream provider switched to a different host/folder mid-playback,
-        // defer the player hot-swap until AFTER this refresh promise settles so an
-        // in-flight Shaka requestFilter awaiting refreshInFlightRef never deadlocks.
-        if (prev.basePrefix && newBasePrefix && prev.basePrefix !== newBasePrefix) {
-          const freshUrl = fresh.hlsUrl;
-          const proxyOpts = {
-            sessionCookie: activeStreamRef.current.sessionCookie,
-            pwMarcoOrigin: activeStreamRef.current.pwMarcoOrigin,
-          };
-          setTimeout(() => {
-            const v = videoRef.current;
-            const resumeAt = v && Number.isFinite(v.currentTime) && v.currentTime > 1 ? v.currentTime : 0;
-            const wasPlaying = v ? !v.paused : true;
-            if (playerRef.current && !hlsRef.current) {
-              playerRef.current
-                .load(proxyUrl(freshUrl, proxyOpts), resumeAt > 1 ? resumeAt : undefined)
-                .then(() => {
-                  if (wasPlaying) videoRef.current?.play().catch(() => {});
-                })
-                .catch(() => {
-                  pendingResumeTimeRef.current = resumeAt;
-                  setAttempt((a) => a + 1);
-                });
-            } else {
-              pendingResumeTimeRef.current = resumeAt;
-              setAttempt((a) => a + 1);
-            }
-          }, 0);
         }
 
         scheduleProactiveRefreshRef.current();
@@ -1116,7 +1165,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
 
     refreshInFlightRef.current = promise;
     return promise;
-  }, [batchId, subjectId, childId, resolveStreamSource]);
+  }, [batchId, subjectId, childId, resolveStreamSource, getBufferedRunwaySec]);
 
   const scheduleProactiveRefresh = useCallback(() => {
     if (proactiveRefreshTimerRef.current) {
@@ -1178,6 +1227,16 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
         let cached = shouldForceRefresh ? undefined : drmCache.get(cacheKey);
 
         if (cached && cached.hlsUrl.includes("herokuapp.com") && !cached.clearKeys) {
+          cached = undefined;
+        }
+        if (
+          cached &&
+          (cached.container?.toUpperCase() === "DASH" || cached.hlsUrl.toLowerCase().includes(".mpd")) &&
+          (!cached.clearKeys || Object.keys(cached.clearKeys).length === 0) &&
+          !cached.licenseToken &&
+          !cached.licenseUrl
+        ) {
+          drmCache.delete(cacheKey);
           cached = undefined;
         }
         if (cached?.expiresAt && cached.expiresAt <= Date.now() + 25_000) {
@@ -1254,6 +1313,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
             : computeStreamTiming(hlsUrl);
 
         const initialQueryParams = hlsUrl.includes("?") ? hlsUrl.substring(hlsUrl.indexOf("?")) : "";
+        const initialBasePrefix = getStreamBasePrefix(hlsUrl);
         activeStreamRef.current = {
           hlsUrl,
           queryParams: initialQueryParams,
@@ -1263,7 +1323,9 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
           sessionCookie,
           pwMarcoOrigin,
           container,
-          basePrefix: getStreamBasePrefix(hlsUrl),
+          source: cached.source,
+          loadedBasePrefix: initialBasePrefix,
+          basePrefix: initialBasePrefix,
           expiresAt: timing.expiresAt,
           refreshAt: timing.refreshAt,
           isExpiring: timing.isExpiring,
@@ -1302,14 +1364,19 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
         }
 
         const loUrl = hlsUrl.toLowerCase().split("?")[0];
+        const isDashUrl =
+          container?.toUpperCase() === "DASH" ||
+          loUrl.endsWith(".mpd") ||
+          loUrl.includes(".mpd");
         const isHlsStream =
-          container?.toUpperCase() === "HLS" ||
-          loUrl.endsWith(".m3u8") ||
-          loUrl.includes("m3u8") ||
-          loUrl.includes("/hls/") ||
-          loUrl.includes("/recorded-stream/") ||
-          loUrl.endsWith(".pdf") ||
-          loUrl.endsWith(".docx");
+          !isDashUrl &&
+          (container?.toUpperCase() === "HLS" ||
+            loUrl.endsWith(".m3u8") ||
+            loUrl.includes("m3u8") ||
+            loUrl.includes("/hls/") ||
+            loUrl.includes("/recorded-stream/") ||
+            loUrl.endsWith(".pdf") ||
+            loUrl.endsWith(".docx"));
 
         const savedResume = Math.max(pendingResumeTimeRef.current || 0, readSavedResumeTime(childId));
         const resumeStartSec = savedResume > 2 ? savedResume : 0;
@@ -1325,8 +1392,9 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
             const hlsConfig: any = {
               enableWorker: true,
               lowLatencyMode: false,
+              startFragPrefetch: true,
               startPosition: resumeStartSec > 0 ? resumeStartSec : -1,
-              maxBufferLength: isDisguisedChunk ? 330 : 60,
+              maxBufferLength: isDisguisedChunk ? 330 : 30,
               maxMaxBufferLength: isDisguisedChunk ? 600 : 120,
               maxBufferSize: 60 * 1024 * 1024,
               xhrSetup: (xhr: XMLHttpRequest, reqUrl: string) => {
@@ -1338,6 +1406,14 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
                   pwMarcoOrigin: live?.pwMarcoOrigin ?? pwMarcoOrigin,
                 };
                 let finalUrl = unwrapVideoProxyUrl(reqUrl);
+                if (
+                  live?.loadedBasePrefix &&
+                  live?.basePrefix &&
+                  live.loadedBasePrefix !== live.basePrefix &&
+                  areDashPathsCompatible(live.loadedBasePrefix, live.basePrefix)
+                ) {
+                  finalUrl = rewriteStreamBasePrefix(finalUrl, live.loadedBasePrefix, live.basePrefix);
+                }
                 // Rewrite PenPencil HLS key request directly to CDN
                 if (finalUrl.includes("/v1/videos/get-hls-key") || (finalUrl.includes(".key") && !finalUrl.includes("pimaxer"))) {
                   const hlsIndex = liveHlsUrl.indexOf("/hls/");
@@ -1388,14 +1464,68 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
                   tracker.count += 1;
                 }
 
+                const vCur = videoRef.current;
+                const runway = getBufferedRunwaySec(vCur);
                 if (httpCode === 401 || httpCode === 403 || httpCode === 410 || tracker.count >= 2) {
-                  if (videoRef.current && videoRef.current.currentTime > 1) {
-                    pendingResumeTimeRef.current = videoRef.current.currentTime;
-                    saveResumeProgress(childId, videoRef.current.currentTime, videoRef.current.duration);
+                  if (vCur && vCur.currentTime > 1) {
+                    pendingResumeTimeRef.current = vCur.currentTime;
+                    saveResumeProgress(childId, vCur.currentTime, vCur.duration);
                   }
-                  refreshActiveStream(true).then((ok) => {
-                    if (cancelled) return;
-                    if (ok && hlsRef.current === hls) {
+                  refreshActiveStream(true, true).then((ok) => {
+                    if (cancelled || hlsRef.current !== hls) return;
+                    const standby = pendingSwitchStreamRef.current;
+                    if (standby && runway < 3) {
+                      pendingSwitchStreamRef.current = null;
+                      const resumeAt = vCur && Number.isFinite(vCur.currentTime) && vCur.currentTime > 1 ? vCur.currentTime : 0;
+                      const wasPlaying = vCur ? !vCur.paused : true;
+                      const standbyIsDash =
+                        standby.container?.toUpperCase() === "DASH" ||
+                        standby.hlsUrl.toLowerCase().split("?")[0].includes(".mpd");
+                      if (standbyIsDash) {
+                        if (resumeAt > 1) {
+                          pendingResumeTimeRef.current = resumeAt;
+                          saveResumeProgress(childId, resumeAt, vCur?.duration || 0);
+                        }
+                        drmCache.set(`${batchId}:${subjectId}:${childId}`, {
+                          hlsUrl: standby.hlsUrl,
+                          clearKeys: standby.clearKeys,
+                          licenseUrl: standby.licenseUrl,
+                          licenseToken: standby.licenseToken,
+                          sessionCookie: standby.sessionCookie,
+                          pwMarcoOrigin: standby.pwMarcoOrigin,
+                          container: standby.container,
+                          source: standby.source,
+                          expiresAt: standby.expiresAt,
+                          refreshAt: standby.refreshAt,
+                          isExpiring: standby.isExpiring,
+                        });
+                        scheduleRecovery("Switching player format…", { forceRefresh: false, bypassRunwayCheck: true });
+                        return;
+                      }
+                      const standbyQp = standby.hlsUrl.includes("?") ? standby.hlsUrl.substring(standby.hlsUrl.indexOf("?")) : "";
+                      const standbyPrefix = getStreamBasePrefix(standby.hlsUrl);
+                      activeStreamRef.current = {
+                        hlsUrl: standby.hlsUrl,
+                        queryParams: standbyQp,
+                        clearKeys: standby.clearKeys,
+                        licenseUrl: standby.licenseUrl,
+                        licenseToken: standby.licenseToken,
+                        sessionCookie: standby.sessionCookie,
+                        pwMarcoOrigin: standby.pwMarcoOrigin,
+                        container: standby.container,
+                        source: standby.source,
+                        loadedBasePrefix: standbyPrefix,
+                        basePrefix: standbyPrefix,
+                        expiresAt: standby.expiresAt,
+                        refreshAt: standby.refreshAt,
+                        isExpiring: standby.isExpiring,
+                      };
+                      hls.loadSource(proxyUrl(standby.hlsUrl, { sessionCookie: standby.sessionCookie, pwMarcoOrigin: standby.pwMarcoOrigin }));
+                      hls.startLoad(resumeAt > 1 ? resumeAt : -1);
+                      if (wasPlaying) vCur?.play().catch(() => {});
+                      return;
+                    }
+                    if (ok || runway > 3) {
                       hls.startLoad();
                     } else {
                       scheduleRecovery("Stream signature expired. Reconnecting…", { forceRefresh: true });
@@ -1459,17 +1589,17 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
         playerRef.current = player;
         const config: any = {
           streaming: {
-            bufferingGoal: 45,
-            rebufferingGoal: 5,
+            bufferingGoal: 30,
+            rebufferingGoal: 2,
             bufferBehind: 30,
             safeSeekOffset: 3,
             stallEnabled: false,
             retryParameters: {
               maxAttempts: 4,
-              baseDelay: 800,
+              baseDelay: 500,
               backoffFactor: 1.5,
               fuzzFactor: 0.3,
-              timeout: 30000,
+              timeout: 12000,
             },
           },
         };
@@ -1509,10 +1639,10 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
               const cur = activeStreamRef.current;
               const isRetry = Number(request.attempt || 0) > 0;
               const msLeft = cur ? cur.expiresAt - Date.now() : Infinity;
-              if (cur && !cur.isCustom && (isRetry || msLeft <= 4_000)) {
+              if (cur && !cur.isCustom && (isRetry || msLeft <= 15_000)) {
                 await Promise.race([
-                  refreshActiveStream(true),
-                  new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 8_000)),
+                  refreshActiveStream(true, isRetry),
+                  new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 12_000)),
                 ]);
               } else if (cur && !cur.isCustom && cur.isExpiring && Date.now() >= cur.refreshAt) {
                 refreshActiveStream(false).catch(() => {});
@@ -1527,8 +1657,21 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
               pwMarcoOrigin: live?.pwMarcoOrigin ?? pwMarcoOrigin,
             };
 
-            // Unwrap proxy from previous attempt before re-signing with the latest query params
+            // Unwrap proxy from previous attempt before rewriting prefix / query params
             request.uris = request.uris.map((u: string) => unwrapVideoProxyUrl(u));
+
+            // 0. Rewrite rotating /api/ls/<TOKEN>/ or compatible base prefix in place
+            if (
+              (type === requestType.SEGMENT || type === requestType.MANIFEST) &&
+              live?.loadedBasePrefix &&
+              live?.basePrefix &&
+              live.loadedBasePrefix !== live.basePrefix &&
+              areDashPathsCompatible(live.loadedBasePrefix, live.basePrefix)
+            ) {
+              request.uris = request.uris.map((u: string) =>
+                rewriteStreamBasePrefix(u, live.loadedBasePrefix, live.basePrefix)
+              );
+            }
 
             // 1. Apply latest query params (Signature, Key-Pair-Id, Policy) to segments & manifests
             if ((type === requestType.SEGMENT || type === requestType.MANIFEST) && liveQp) {
@@ -1563,7 +1706,8 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
                       } catch { }
                     }
                     const searchStr = newParams.toString() ? "?" + newParams.toString() : "";
-                    request.uris[0] = `${cdnBase}/hls/enc.key${searchStr}`;
+                    const keyBaseUrl = `${cdnBase}/hls/enc.key${searchStr}`;
+                    request.uris[0] = liveQp ? replaceAuthQueryParams(keyBaseUrl, liveQp) : keyBaseUrl;
                     return;
                   }
                 } catch (e) {
@@ -1609,6 +1753,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
           if (cancelled) return;
           const detail = (event as any).detail ?? event;
           const code = Number(detail?.code ?? 0);
+          const isFatal = Number(detail?.severity ?? 2) === 2;
           const message = detail?.message || `Playback error (code ${code || "?"})`;
           const transient =
             (code >= 7000 && code < 8000) ||
@@ -1617,8 +1762,72 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
             code === 1003 ||
             /network|timeout|fetch|load|connection|403|401/i.test(message);
           if (transient) {
+            const vCur = videoRef.current;
+            const standby = pendingSwitchStreamRef.current;
+            if (standby && (isFatal || getBufferedRunwaySec(vCur) < 3)) {
+              pendingSwitchStreamRef.current = null;
+              const resumeAt = vCur && Number.isFinite(vCur.currentTime) && vCur.currentTime > 1 ? vCur.currentTime : 0;
+              const wasPlaying = vCur ? !vCur.paused : true;
+              const standbyLo = standby.hlsUrl.toLowerCase().split("?")[0];
+              const standbyIsDash =
+                standby.container?.toUpperCase() === "DASH" ||
+                standbyLo.endsWith(".mpd") ||
+                standbyLo.includes(".mpd");
+              if (!standbyIsDash) {
+                if (resumeAt > 1) {
+                  pendingResumeTimeRef.current = resumeAt;
+                  saveResumeProgress(childId, resumeAt, vCur?.duration || 0);
+                }
+                drmCache.set(`${batchId}:${subjectId}:${childId}`, {
+                  hlsUrl: standby.hlsUrl,
+                  clearKeys: standby.clearKeys,
+                  licenseUrl: standby.licenseUrl,
+                  licenseToken: standby.licenseToken,
+                  sessionCookie: standby.sessionCookie,
+                  pwMarcoOrigin: standby.pwMarcoOrigin,
+                  container: standby.container,
+                  source: standby.source,
+                  expiresAt: standby.expiresAt,
+                  refreshAt: standby.refreshAt,
+                  isExpiring: standby.isExpiring,
+                });
+                scheduleRecovery("Switching player format…", { forceRefresh: false, bypassRunwayCheck: true });
+                return;
+              }
+              const standbyQp = standby.hlsUrl.includes("?") ? standby.hlsUrl.substring(standby.hlsUrl.indexOf("?")) : "";
+              const standbyPrefix = getStreamBasePrefix(standby.hlsUrl);
+              activeStreamRef.current = {
+                hlsUrl: standby.hlsUrl,
+                queryParams: standbyQp,
+                clearKeys: standby.clearKeys,
+                licenseUrl: standby.licenseUrl,
+                licenseToken: standby.licenseToken,
+                sessionCookie: standby.sessionCookie,
+                pwMarcoOrigin: standby.pwMarcoOrigin,
+                container: standby.container,
+                source: standby.source,
+                loadedBasePrefix: standbyPrefix,
+                basePrefix: standbyPrefix,
+                expiresAt: standby.expiresAt,
+                refreshAt: standby.refreshAt,
+                isExpiring: standby.isExpiring,
+              };
+              if (standby.clearKeys && Object.keys(standby.clearKeys).length > 0) {
+                try { player.configure({ drm: { clearKeys: standby.clearKeys } }); } catch { }
+              }
+              player
+                .load(proxyUrl(standby.hlsUrl, { sessionCookie: standby.sessionCookie, pwMarcoOrigin: standby.pwMarcoOrigin }), resumeAt > 1 ? resumeAt : undefined)
+                .then(() => {
+                  if (wasPlaying) videoRef.current?.play().catch(() => { });
+                })
+                .catch(() => {
+                  scheduleRecovery(message, { forceRefresh: true, bypassRunwayCheck: isFatal });
+                });
+              return;
+            }
             scheduleRecovery(message, {
               forceRefresh: code === 1001 || code === 1002 || /403|401|network|load/i.test(message),
+              bypassRunwayCheck: isFatal,
             });
           } else {
             setStatus("error");
@@ -1753,7 +1962,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
       const wasPlaying = !video.paused;
       stallTimerRef.current = setTimeout(() => {
         stallTimerRef.current = null;
-        if (wasPlaying && !video.paused && video.readyState < 3) {
+        if (wasPlaying && !video.paused && video.readyState < 3 && getBufferedRunwaySec(video) < 1.5) {
           saveResumeProgress(childId, video.currentTime, video.duration);
           scheduleRecovery("Video is taking too long to buffer.", { forceRefresh: true });
         }
@@ -1935,6 +2144,10 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
   function seekToSec(sec: number) {
     const v = videoRef.current;
     if (!v) return;
+    const cur = activeStreamRef.current;
+    if (cur && !cur.isCustom && cur.isExpiring && Date.now() >= cur.expiresAt - 22_000) {
+      refreshActiveStream(true).catch(() => {});
+    }
     const dur = Number.isFinite(v.duration) ? v.duration : Infinity;
     const target = Math.max(0, Math.min(dur, Number(sec) || 0));
     try {

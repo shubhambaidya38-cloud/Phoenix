@@ -1,28 +1,50 @@
 import { useMemo, useState, useEffect, useRef } from "react";
-import { usePageMeta, breadcrumbSchema } from "@/hooks/usePageMeta";
-import { useTopicContents, useAllTopicContents, useBatchDetails, useTopics, useAttachmentUrls, getPdfUrl, ContentType, ContentItem, AttachmentUrlItem } from "@/hooks/usePWApi";
 import { useQueryClient } from "@tanstack/react-query";
+import { usePageMeta, breadcrumbSchema } from "@/hooks/usePageMeta";
+import {
+  useTopicContents,
+  useAllTopicContents,
+  useBatchDetails,
+  useTopics,
+  useDppList,
+  getPdfUrl,
+  ContentType,
+  ContentItem,
+  DppQuizItem,
+  Topic as TopicType,
+} from "@/hooks/usePWApi";
 import { Layout } from "@/components/layout";
 import { Link, useParams, useLocation } from "wouter";
 import { motion, AnimatePresence } from "framer-motion";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Button } from "@/components/ui/button";
-import { AlertCircle, Play, FileText, Clock, BookOpen, ExternalLink, Calendar, Download, CheckCircle2, Loader2, Send } from "lucide-react";
-import { SaveOfflineButton } from "@/components/save-offline-button";
+import {
+  AlertCircle,
+  Play,
+  FileText,
+  BookOpen,
+  ExternalLink,
+  CheckCircle2,
+  Loader2,
+  ListChecks,
+  HelpCircle,
+  Trophy,
+  Timer,
+} from "lucide-react";
 import { useCompletedItems } from "@/hooks/useCompletedItems";
 import { useToast } from "@/hooks/use-toast";
 import { PW_API } from "@/lib/pwApiStore";
 import { apiUrl } from "@/lib/apiUrl";
 import { useVerifiedAccess } from "@/hooks/useAdmin";
 import { addStudyXp } from "@/hooks/useStudyXp";
-import JSZip from "jszip";
 
-type TabKey = ContentType;
+type TabKey = ContentType | "DppQuiz";
 
-const TABS: { key: TabKey; label: string; icon: typeof Play }[] = [
-  { key: "videos", label: "Videos", icon: Play },
-  { key: "notes", label: "Notes", icon: FileText },
-  { key: "DppNotes", label: "DPP Notes", icon: BookOpen },
+const TABS: { key: TabKey; label: string }[] = [
+  { key: "videos", label: "Lectures" },
+  { key: "notes", label: "Notes" },
+  { key: "DppNotes", label: "DPP Notes" },
+  { key: "DppQuiz", label: "DPP Quiz" },
 ];
 
 function getVideoThumb(vid: any): string | null {
@@ -43,7 +65,6 @@ interface NoteItemProps {
   baseIndex: number;
 }
 
-
 interface ExtractedPdf {
   title: string;
   url: string | null;
@@ -56,72 +77,89 @@ function getPdfsFromContent(content: any, isDpp: boolean): ExtractedPdf[] {
   const baseTitle = content.name ?? content.topic ?? (isDpp ? "DPP Sheet" : "Study Notes");
   const candidates: (ExtractedPdf & { priority: number })[] = [];
 
-  // Helper to extract from an array of Attachment objects
-  const extractAttachments = (atts: any[], title: string, hwId: string | undefined, priority: number) => {
+  const extractAttachments = (
+    atts: any[],
+    title: string,
+    hwId: string | undefined,
+    priority: number,
+  ) => {
     if (!atts || atts.length === 0) return false;
     let found = false;
     atts.forEach((att: any) => {
       let url: string | null = getPdfUrl(att);
       let p = priority;
       if (url) {
-        if (!url.includes('.pdf') && !url.includes('.doc')) {
-           p -= 50; // lower priority for suspected bad URLs
+        if (!url.includes(".pdf") && !url.includes(".doc")) {
+          p -= 50;
         }
       } else {
         url = null;
         p -= 10;
       }
-      candidates.push({ title, url, homeworkId: hwId, pdfId: content._id, attachmentId: att?._id, priority: p });
+      candidates.push({
+        title,
+        url,
+        homeworkId: hwId,
+        pdfId: content._id,
+        attachmentId: att?._id,
+        priority: p,
+      });
       found = true;
     });
     return found;
   };
 
-  // 1. Try content.homeworkIds (Priority 30)
   if (content.homeworkIds && content.homeworkIds.length > 0) {
     content.homeworkIds.forEach((hw: any) => {
       const hwTitle = hw.topic ?? hw.note ?? hw.slug ?? baseTitle;
       const found = extractAttachments(hw.attachmentIds, hwTitle, hw._id, 30);
       if (!found) {
-        candidates.push({ title: hwTitle, url: null, homeworkId: hw._id, pdfId: content._id, priority: 25 });
+        candidates.push({
+          title: hwTitle,
+          url: null,
+          homeworkId: hw._id,
+          pdfId: content._id,
+          priority: 25,
+        });
       }
     });
   }
 
-  // 2. Try content.attachmentIds (Top-level) (Priority 20)
   if (content.attachmentIds && content.attachmentIds.length > 0) {
     extractAttachments(content.attachmentIds, baseTitle, undefined, 20);
   }
 
-  // 3. Try content.urls (Priority 10)
   if (content.urls && content.urls.length > 0) {
     content.urls.forEach((u: any) => {
-      candidates.push({ title: u.name ?? baseTitle, url: u.url, pdfId: content._id, priority: 10 });
+      candidates.push({
+        title: u.name ?? baseTitle,
+        url: u.url,
+        pdfId: content._id,
+        priority: 10,
+      });
     });
   }
 
-  // Filter candidates to prioritize items with valid URLs
   let bestCandidates = candidates;
   if (candidates.length > 0) {
-    const withUrls = candidates.filter(c => !!c.url);
+    const withUrls = candidates.filter((c) => !!c.url);
     if (withUrls.length > 0) {
-      const maxPriority = Math.max(...withUrls.map(c => c.priority));
-      bestCandidates = withUrls.filter(c => c.priority === maxPriority);
+      const maxPriority = Math.max(...withUrls.map((c) => c.priority));
+      bestCandidates = withUrls.filter((c) => c.priority === maxPriority);
     } else {
-      const maxPriority = Math.max(...candidates.map(c => c.priority));
-      bestCandidates = candidates.filter(c => c.priority === maxPriority);
+      const maxPriority = Math.max(...candidates.map((c) => c.priority));
+      bestCandidates = candidates.filter((c) => c.priority === maxPriority);
     }
   }
 
-  const rows: ExtractedPdf[] = bestCandidates.map(c => ({
+  const rows: ExtractedPdf[] = bestCandidates.map((c) => ({
     title: c.title,
     url: c.url,
     homeworkId: c.homeworkId,
     pdfId: c.pdfId,
-    attachmentId: c.attachmentId
+    attachmentId: c.attachmentId,
   }));
 
-  // Fallback if nothing found
   if (rows.length === 0) {
     rows.push({ title: baseTitle, url: null, pdfId: content._id });
   }
@@ -129,6 +167,95 @@ function getPdfsFromContent(content: any, isDpp: boolean): ExtractedPdf[] {
   return rows;
 }
 
+async function resolveSchedulePdfUrl(
+  batchId: string,
+  subjectId: string,
+  contentId: string,
+  homeworkId: string | undefined,
+  isDpp: boolean,
+  index: number,
+  fallbackUrl: string,
+): Promise<string> {
+  let finalUrl =
+    fallbackUrl &&
+    (fallbackUrl.includes(".pdf") ||
+      fallbackUrl.includes(".doc") ||
+      fallbackUrl.startsWith("http"))
+      ? fallbackUrl
+      : "";
+
+  if (!finalUrl) {
+    try {
+      const res = await fetch(
+        apiUrl(
+          `/GetPdf?BatchId=${encodeURIComponent(batchId)}&SubjectId=${encodeURIComponent(subjectId)}&PdfId=${encodeURIComponent(contentId)}&HomeworkId=${encodeURIComponent(homeworkId || "")}`,
+        ),
+      );
+      if (res.ok) {
+        const json = await res.json();
+        const d = json.data;
+        if (d && d.key) {
+          finalUrl = d.fullUrl || (d.baseUrl || "https://static.pw.live/") + d.key;
+        }
+      }
+    } catch (err) {
+      console.warn("GetPdf resolution error:", err);
+    }
+  }
+
+  if (!finalUrl) {
+    try {
+      const res = await fetch(
+        `${PW_API}/v1/batches/${batchId}/subject/${subjectId}/schedule/${contentId}/schedule-details`,
+      );
+      if (res.ok) {
+        const json = await res.json();
+        const schedData = json.data;
+
+        const urls: string[] = [];
+        const extractAtts = (atts: any[]) => {
+          if (!atts) return;
+          atts.forEach((att) => {
+            const u = getPdfUrl(att);
+            if (u && (u.includes(".pdf") || u.includes(".doc") || u.startsWith("http"))) {
+              urls.push(u);
+            }
+          });
+        };
+
+        if (isDpp) {
+          if (schedData?.dpp?.homeworkIds) {
+            schedData.dpp.homeworkIds.forEach((hw: any) => extractAtts(hw.attachmentIds));
+          } else if (schedData?.homeworkIds) {
+            schedData.homeworkIds.forEach((hw: any) => extractAtts(hw.attachmentIds));
+          }
+        } else {
+          if (schedData?.homeworkIds) {
+            schedData.homeworkIds.forEach((hw: any) => extractAtts(hw.attachmentIds));
+          }
+          if (schedData?.attachmentIds) {
+            extractAtts(schedData.attachmentIds);
+          }
+        }
+        if (schedData?.urls) {
+          schedData.urls.forEach((u: any) => {
+            if (u.url) urls.push(u.url);
+          });
+        }
+
+        if (urls[index]) {
+          finalUrl = urls[index];
+        } else if (urls.length > 0 && !finalUrl) {
+          finalUrl = urls[0];
+        }
+      }
+    } catch (err) {
+      console.warn("Failed to fetch schedule-details", err);
+    }
+  }
+
+  return finalUrl;
+}
 
 function OpenPdfButton({
   batchId,
@@ -137,7 +264,7 @@ function OpenPdfButton({
   homeworkId,
   isDpp,
   index,
-  fallbackUrl
+  fallbackUrl,
 }: {
   batchId: string;
   subjectId: string;
@@ -150,12 +277,10 @@ function OpenPdfButton({
   const [loading, setLoading] = useState(false);
   const { toast } = useToast();
   const { ensureAccessOrRedirect } = useVerifiedAccess();
-  
+
   const handleOpen = async () => {
-    // Check verified access key before opening protected document
     if (!ensureAccessOrRedirect()) return;
 
-    // Open a blank tab synchronously during user gesture so browser doesn't block it
     const newTab = window.open("", "_blank");
     if (newTab) {
       newTab.opener = null;
@@ -163,73 +288,20 @@ function OpenPdfButton({
 
     setLoading(true);
     try {
-      let finalUrl = fallbackUrl && (fallbackUrl.includes('.pdf') || fallbackUrl.includes('.doc') || fallbackUrl.startsWith('http')) ? fallbackUrl : "";
-      
-      // 1. Lazy on-demand key resolution via /api/GetPdf
-      if (!finalUrl) {
-        try {
-          const res = await fetch(
-            apiUrl(`/GetPdf?BatchId=${encodeURIComponent(batchId)}&SubjectId=${encodeURIComponent(subjectId)}&PdfId=${encodeURIComponent(contentId)}&HomeworkId=${encodeURIComponent(homeworkId || "")}`)
-          );
-          if (res.ok) {
-            const json = await res.json();
-            const d = json.data;
-            if (d && d.key) {
-              finalUrl = d.fullUrl || ((d.baseUrl || "https://static.pw.live/") + d.key);
-            }
-          }
-        } catch (err) {
-          console.warn("GetPdf resolution error:", err);
-        }
-      }
+      const finalUrl = await resolveSchedulePdfUrl(
+        batchId,
+        subjectId,
+        contentId,
+        homeworkId,
+        isDpp,
+        index,
+        fallbackUrl,
+      );
 
-      // 2. Fallback to schedule-details
-      if (!finalUrl) {
-        try {
-          const res = await fetch(`${PW_API}/v1/batches/${batchId}/subject/${subjectId}/schedule/${contentId}/schedule-details`);
-          if (res.ok) {
-            const json = await res.json();
-            const schedData = json.data;
-            
-            const urls: string[] = [];
-            const extractAtts = (atts: any[]) => {
-              if (!atts) return;
-              atts.forEach(att => {
-                 const u = getPdfUrl(att);
-                 if (u && (u.includes('.pdf') || u.includes('.doc') || u.startsWith('http'))) urls.push(u);
-              });
-            };
-            
-            if (isDpp) {
-               if (schedData?.dpp?.homeworkIds) {
-                 schedData.dpp.homeworkIds.forEach((hw: any) => extractAtts(hw.attachmentIds));
-               } else if (schedData?.homeworkIds) {
-                 schedData.homeworkIds.forEach((hw: any) => extractAtts(hw.attachmentIds));
-               }
-            } else {
-               if (schedData?.homeworkIds) {
-                 schedData.homeworkIds.forEach((hw: any) => extractAtts(hw.attachmentIds));
-               }
-               if (schedData?.attachmentIds) {
-                 extractAtts(schedData.attachmentIds);
-               }
-            }
-            if (schedData?.urls) {
-               schedData.urls.forEach((u: any) => { if (u.url) urls.push(u.url); });
-            }
-            
-            if (urls[index]) {
-              finalUrl = urls[index];
-            } else if (urls.length > 0 && !finalUrl) {
-              finalUrl = urls[0];
-            }
-          }
-        } catch (err) {
-          console.warn("Failed to fetch schedule-details", err);
-        }
-      }
-      
-      if (finalUrl && (finalUrl.includes('.pdf') || finalUrl.includes('.doc') || finalUrl.startsWith('http'))) {
+      if (
+        finalUrl &&
+        (finalUrl.includes(".pdf") || finalUrl.includes(".doc") || finalUrl.startsWith("http"))
+      ) {
         addStudyXp(1);
         if (newTab) {
           newTab.location.href = finalUrl;
@@ -241,7 +313,7 @@ function OpenPdfButton({
         toast({
           title: "Document Not Found",
           description: "PW server par iss lecture ki PDF file / key upload nahi ki gayi hai.",
-          variant: "destructive"
+          variant: "destructive",
         });
       }
     } catch (err) {
@@ -250,7 +322,7 @@ function OpenPdfButton({
       toast({
         title: "Error",
         description: "Document open karte waqt error aaya.",
-        variant: "destructive"
+        variant: "destructive",
       });
     } finally {
       setLoading(false);
@@ -260,7 +332,7 @@ function OpenPdfButton({
   return (
     <Button
       variant="outline"
-      className="flex items-center gap-1.5 cursor-pointer touch-manipulation"
+      className="flex items-center gap-1.5 rounded-full cursor-pointer touch-manipulation"
       onClick={handleOpen}
       disabled={loading}
     >
@@ -286,51 +358,65 @@ function NoteItem({ batchId, subjectId, content, contentType, baseIndex }: NoteI
         return (
           <motion.div
             key={url ?? `${content._id}-${homeworkId ?? i}`}
-            initial={{ opacity: 0, x: -10 }}
-            animate={{ opacity: 1, x: 0 }}
-            transition={{ duration: 0.2, delay: (baseIndex + i) * 0.04 }}
-            className={`flex items-center gap-4 p-4 bg-card rounded-xl border transition-all ${
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.16, delay: Math.min((baseIndex + i) * 0.03, 0.25) }}
+            className={`flex items-center gap-3.5 sm:gap-4 p-3.5 sm:p-4 bg-card rounded-[18px] border transition-all ${
               done
                 ? "border-green-500/40 bg-green-500/5"
-                : "border-border/50 hover:border-primary/30 hover:bg-card/80"
+                : "border-border/80 hover:border-primary/70"
             }`}
             data-testid={`card-note-${content._id}-${i}`}
           >
-            <div className={`w-10 h-10 rounded-lg flex items-center justify-center flex-shrink-0 ${done ? "bg-green-500/15 text-green-500" : "bg-primary/10 text-primary"}`}>
-              {done
-                ? <CheckCircle2 className="w-5 h-5" />
-                : contentType === "DppNotes"
-                  ? <BookOpen className="w-5 h-5" />
-                  : <FileText className="w-5 h-5" />}
+            <div
+              className={`w-11 h-11 rounded-xl flex items-center justify-center flex-shrink-0 border ${
+                done
+                  ? "bg-green-500/15 border-green-500/30 text-green-500"
+                  : "bg-secondary border-border/50 text-primary"
+              }`}
+            >
+              {done ? (
+                <CheckCircle2 className="w-5 h-5" />
+              ) : contentType === "DppNotes" ? (
+                <BookOpen className="w-5 h-5" />
+              ) : (
+                <FileText className="w-5 h-5" />
+              )}
             </div>
             <div className="flex-1 min-w-0">
-              <p className={`font-semibold text-sm truncate ${done ? "line-through text-muted-foreground" : ""}`}>{title}</p>
-              <p className="text-xs text-muted-foreground mt-0.5">{done ? "Completed" : "PDF Document"}</p>
+              <p
+                className={`font-display font-semibold text-sm sm:text-[15.5px] truncate ${
+                  done ? "line-through text-muted-foreground" : "text-foreground"
+                }`}
+              >
+                {title}
+              </p>
+              <p className="text-xs text-muted-foreground mt-0.5">
+                {done ? "Completed" : "PDF Document"}
+              </p>
             </div>
             <div className="flex items-center gap-2 flex-shrink-0">
               {contentType === "DppNotes" && (
                 <button
-                  onClick={() =>
-                    toggle({ id: itemId, type: "dpp", batchId, title })
-                  }
+                  onClick={() => toggle({ id: itemId, type: "dpp", batchId, title })}
                   title={done ? "Mark as incomplete" : "Mark as done"}
                   className={`w-8 h-8 rounded-full flex items-center justify-center border transition-all touch-manipulation ${
                     done
                       ? "bg-green-500/15 border-green-500/40 text-green-500 hover:bg-green-500/25"
-                      : "border-border/50 text-muted-foreground hover:border-green-500/50 hover:text-green-500 hover:bg-green-500/10"
+                      : "border-border/60 text-muted-foreground hover:border-green-500/50 hover:text-green-500 hover:bg-green-500/10"
                   }`}
                 >
                   <CheckCircle2 className="w-4 h-4" />
                 </button>
               )}
-              <OpenPdfButton 
-                batchId={batchId} 
-                subjectId={subjectId} 
-                contentId={content._id} 
+              <OpenPdfButton
+                batchId={batchId}
+                subjectId={subjectId}
+                contentId={content._id}
                 homeworkId={homeworkId}
-                isDpp={isDpp} 
-                index={i} 
-                fallbackUrl={url || ""} 
+                isDpp={isDpp}
+                index={i}
+                fallbackUrl={url || ""}
               />
             </div>
           </motion.div>
@@ -349,196 +435,13 @@ interface TabContentProps {
   contentType: ContentType;
 }
 
-function DownloadAllButton({ items, contentType, batchId, subjectId }: { items: ContentItem[], contentType: ContentType, batchId: string, subjectId: string }) {
-  const [downloading, setDownloading] = useState(false);
-  const [progress, setProgress] = useState(0);
-  const [total, setTotal] = useState(0);
-  const [isZipping, setIsZipping] = useState(false);
-
-  
-  const { accessGateEnabled } = useVerifiedAccess();
-
-  useEffect(() => {
-    if (sessionStorage.getItem("pwx_download_unlocked") === "true") {
-      sessionStorage.removeItem("pwx_download_unlocked");
-      localStorage.removeItem("pwx_download_intent");
-      handleDownload(true);
-    }
-  }, []);
-
-  const handleDownload = async (skipAd = false) => {
-    if (downloading) return;
-    setDownloading(true);
-
-    if (!skipAd && accessGateEnabled) {
-      localStorage.setItem("pwx_download_intent", window.location.pathname);
-      window.location.href = "https://arolinks.com/JlLtYn";
-      return;
-    }
-
-    setIsZipping(false);
-    setProgress(0);
-    setTotal(0);
-
-    const pdfs: { title: string, url: string }[] = [];
-    const isDpp = contentType === "DppNotes";
-    
-    // Step 1: Get attachment URLs directly from content
-    const zip = new JSZip();
-
-    const extractRealUrls = (schedData: any, isDpp: boolean) => {
-      const urls: string[] = [];
-      const extractAtts = (atts: any[]) => {
-        if (!atts) return;
-        atts.forEach(att => {
-           const u = getPdfUrl(att);
-           if (u && (u.includes('.pdf') || u.includes('.doc'))) urls.push(u);
-        });
-      };
-      
-      if (isDpp) {
-         if (schedData.dpp?.homeworkIds) {
-           schedData.dpp.homeworkIds.forEach((hw: any) => extractAtts(hw.attachmentIds));
-         } else if (schedData.homeworkIds) {
-           schedData.homeworkIds.forEach((hw: any) => extractAtts(hw.attachmentIds));
-         }
-      } else {
-         if (schedData.homeworkIds) {
-           schedData.homeworkIds.forEach((hw: any) => extractAtts(hw.attachmentIds));
-         }
-         extractAtts(schedData.attachmentIds);
-      }
-      if (schedData.urls) {
-         schedData.urls.forEach((u: any) => { if (u.url) urls.push(u.url); });
-      }
-      return urls;
-    };
-
-    for (const content of items) {
-      const extractedPdfs = getPdfsFromContent(content, isDpp);
-      
-      // Try to get real URLs from schedule-details
-      let realUrls: string[] = [];
-      try {
-        const res = await fetch(`${PW_API}/v1/batches/${batchId}/subject/${subjectId}/schedule/${content._id}/schedule-details`);
-        if (res.ok) {
-          const json = await res.json() as { success: boolean; data: any };
-          realUrls = extractRealUrls(json.data, isDpp);
-        }
-      } catch (err) {
-        console.error("Failed to fetch schedule-details", err);
-      }
-
-      for (let i = 0; i < extractedPdfs.length; i++) {
-        const pdf = extractedPdfs[i];
-        let finalUrl = realUrls[i] || pdf.url;
-        
-        // If not found in schedule-details, resolve on-demand via /api/GetPdf
-        if (!finalUrl || (!finalUrl.includes('.pdf') && !finalUrl.includes('.doc') && !finalUrl.startsWith('http'))) {
-          try {
-            const hwId = pdf.homeworkId || content.homeworkIds?.[i]?._id || content.homeworkIds?.[0]?._id;
-            const res = await fetch(
-              apiUrl(
-                `/GetPdf?BatchId=${encodeURIComponent(batchId)}&SubjectId=${encodeURIComponent(subjectId)}&PdfId=${encodeURIComponent(content._id)}&HomeworkId=${encodeURIComponent(hwId || "")}`
-              )
-            );
-            if (res.ok) {
-              const json = await res.json();
-              if (json.data?.key) {
-                finalUrl = json.data.fullUrl || ((json.data.baseUrl || "https://static.pw.live/") + json.data.key);
-              }
-            }
-          } catch (e) {
-            console.warn("Download resolution failed for item:", pdf.title, e);
-          }
-        }
-
-        if (finalUrl) {
-          pdfs.push({ title: pdf.title, url: finalUrl });
-        }
-      }
-    }
-
-    if (pdfs.length === 0) {
-      setDownloading(false);
-      return;
-    }
-
-    setTotal(pdfs.length);
-
-    for (let i = 0; i < pdfs.length; i++) {
-      const { title, url } = pdfs[i];
-      try {
-        const proxiedUrl = apiUrl(`/pdf?url=${encodeURIComponent(url)}`);
-        const res = await fetch(proxiedUrl);
-        if (!res.ok) throw new Error("Fetch failed");
-        const blob = await res.blob();
-        
-        const safeTitle = title.replace(/[/\\?%*:|"<>]/g, '-').trim() || `Document_${i+1}`;
-        zip.file(`${safeTitle}.pdf`, blob);
-      } catch (err) {
-        console.error("Failed to download", title, err);
-      }
-      setProgress(i + 1);
-    }
-
-    if (Object.keys(zip.files).length > 0) {
-      setIsZipping(true);
-      try {
-        const content = await zip.generateAsync({ type: "blob" });
-        const objUrl = URL.createObjectURL(content);
-        const a = document.createElement("a");
-        a.href = objUrl;
-        const zipName = (contentType === "DppNotes" ? "DPPs" : "Notes") + "_YOUR_STUDY.zip";
-        a.download = zipName;
-        document.body.appendChild(a);
-        a.click();
-        document.body.removeChild(a);
-        URL.revokeObjectURL(objUrl);
-      } catch (e) {
-        console.error("Failed to generate zip", e);
-      }
-    }
-
-    setIsZipping(false);
-    setDownloading(false);
-    setProgress(0);
-    setTotal(0);
-  };
-
-  if (items.length === 0) return null;
-
-  return (
-    <Button 
-      size="sm" 
-      variant="outline" 
-      className="text-xs h-8 gap-1.5 bg-background/50 hover:bg-background shadow-sm"
-      onClick={() => handleDownload(false)}
-      disabled={downloading}
-    >
-      {downloading ? (
-        <>
-          <Loader2 className="w-3.5 h-3.5 animate-spin" />
-          {isZipping ? "Zipping..." : `${progress} / ${total}`}
-        </>
-      ) : (
-        <>
-          <Download className="w-3.5 h-3.5" />
-          Download All
-        </>
-      )}
-    </Button>
-  );
-}
-
-/* ── Notes: sequential page-walker ── */
+/* ── Notes: sequential page-walker (no Download All one-click zip) ── */
 function NotesTabContent({ batchId, subjectId, topicId, contentType }: TabContentProps) {
   const [fetchPage, setFetchPage] = useState(1);
   const [allItems, setAllItems] = useState<ContentItem[]>([]);
   const [done, setDone] = useState(false);
   const seenIds = useRef<Set<string>>(new Set());
 
-  // Reset when topic / type changes
   useEffect(() => {
     setFetchPage(1);
     setAllItems([]);
@@ -547,26 +450,29 @@ function NotesTabContent({ batchId, subjectId, topicId, contentType }: TabConten
   }, [batchId, subjectId, topicId, contentType]);
 
   const { data, isLoading, isError, refetch } = useTopicContents(
-    batchId, subjectId, topicId, contentType, fetchPage
+    batchId,
+    subjectId,
+    topicId,
+    contentType,
+    fetchPage,
   );
 
   useEffect(() => {
     if (!data) return;
     const incoming = Array.isArray(data.data) ? data.data : [];
 
-    // De-duplicate by _id in case the API repeats items across pages
-    const fresh = incoming.filter(item => item && !seenIds.current.has(item._id));
-    fresh.forEach(item => seenIds.current.add(item._id));
+    const fresh = incoming.filter((item) => item && !seenIds.current.has(item._id));
+    fresh.forEach((item) => seenIds.current.add(item._id));
 
     if (fresh.length > 0) {
-      setAllItems(prev => [...prev, ...fresh]);
+      setAllItems((prev) => [...prev, ...fresh]);
       if (fetchPage < MAX_NOTE_PAGES) {
-        setFetchPage(p => p + 1); // advance to next page
+        setFetchPage((p) => p + 1);
       } else {
         setDone(true);
       }
     } else {
-      setDone(true); // empty page → all items fetched
+      setDone(true);
     }
   }, [data]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -574,9 +480,9 @@ function NotesTabContent({ batchId, subjectId, topicId, contentType }: TabConten
 
   if (isLoading && allItems.length === 0) {
     return (
-      <div className="mt-6 space-y-3">
-        {Array.from({ length: 6 }).map((_, i) => (
-          <Skeleton key={i} className="h-16 w-full rounded-xl" />
+      <div className="mt-4 space-y-3">
+        {Array.from({ length: 5 }).map((_, i) => (
+          <Skeleton key={i} className="h-[74px] w-full rounded-[18px]" />
         ))}
       </div>
     );
@@ -587,28 +493,26 @@ function NotesTabContent({ batchId, subjectId, topicId, contentType }: TabConten
       <div className="flex flex-col items-center justify-center py-16 gap-4 text-center">
         <AlertCircle className="w-10 h-10 text-destructive" />
         <p className="text-muted-foreground">Failed to load content.</p>
-        <Button onClick={() => refetch()} variant="outline" size="sm">Retry</Button>
+        <Button onClick={() => refetch()} variant="outline" size="sm">
+          Retry
+        </Button>
       </div>
     );
   }
 
   if (done && allItems.length === 0) {
     return (
-      <div className="flex flex-col items-center justify-center py-16 text-center text-muted-foreground">
+      <div className="flex flex-col items-center justify-center py-16 text-center text-muted-foreground bg-card rounded-[18px] border border-border/60 mt-4">
         <FileText className="w-12 h-12 mb-4 opacity-30" />
-        <p className="text-lg font-medium">No {contentType === "DppNotes" ? "DPP Notes" : "Notes"} available for this topic.</p>
+        <p className="text-base font-medium">
+          No {contentType === "DppNotes" ? "DPP Notes" : "Notes"} available for this topic.
+        </p>
       </div>
     );
   }
 
   return (
-    <div className="mt-6 space-y-3">
-      {done && allItems.length > 0 && (
-        <div className="pb-2 border-b border-border/30 mb-4 flex items-center justify-between">
-          <span className="text-xs text-muted-foreground font-medium uppercase tracking-wider">{allItems.length} document{allItems.length !== 1 ? "s" : ""}</span>
-          <DownloadAllButton items={allItems} contentType={contentType} batchId={batchId} subjectId={subjectId} />
-        </div>
-      )}
+    <div className="mt-4 flex flex-col gap-3">
       {allItems.map((content, index) => (
         <NoteItem
           key={content._id}
@@ -629,22 +533,262 @@ function NotesTabContent({ batchId, subjectId, topicId, contentType }: TabConten
   );
 }
 
-/* ── Videos ── */
-function VideosTabContent({ batchId, subjectId, topicId, contentType }: TabContentProps) {
-  const { data, isLoading, isError, refetch } = useAllTopicContents(batchId, subjectId, topicId, contentType);
+/* ── Lecture card matching Photo 3 (thumbnail left, title/meta middle, NOTES & DPP right) ── */
+function LectureRowCard({
+  content,
+  index,
+  batchId,
+  subjectId,
+  topicId,
+  onSwitchTab,
+}: {
+  content: ContentItem;
+  index: number;
+  batchId: string;
+  subjectId: string;
+  topicId: string;
+  onSwitchTab: (tab: TabKey) => void;
+}) {
   const { toggle, isCompleted } = useCompletedItems();
-  const { hasAccess, isChecking, ensureAccessOrRedirect } = useVerifiedAccess();
-  const { toast } = useToast();
-  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const { ensureAccessOrRedirect } = useVerifiedAccess();
+  const [loadingKind, setLoadingKind] = useState<"notes" | "dpp" | null>(null);
+
+  const vid = content.videoDetails;
+  const thumb = getVideoThumb(vid);
+  const dur = vid?.duration ? String(vid.duration) : "";
+  const title = vid?.name ?? content.topic ?? "Lecture Video";
+  const videoTypeParam = (vid as any)?.videoType || (vid as any)?.urlType || "";
+  const watchUrl = `/watch?batchId=${encodeURIComponent(batchId)}&subjectId=${encodeURIComponent(subjectId)}&childId=${encodeURIComponent(content._id)}&title=${encodeURIComponent(title)}${thumb ? `&poster=${encodeURIComponent(thumb)}` : ""}${videoTypeParam ? `&videoType=${encodeURIComponent(String(videoTypeParam))}` : ""}`;
+  const done = isCompleted(content._id);
+
+  let resumeTime = 0;
+  let resumePct = 0;
+  try {
+    const raw = localStorage.getItem(`pw-resume-${content._id}`);
+    if (raw) {
+      if (raw.startsWith("{")) {
+        const parsed = JSON.parse(raw);
+        resumeTime = Number(parsed?.time) || 0;
+        const d = Number(parsed?.duration) || 0;
+        if (d > 0 && resumeTime > 5) resumePct = Math.min(100, Math.round((resumeTime / d) * 100));
+      } else {
+        resumeTime = parseFloat(raw) || 0;
+      }
+    }
+  } catch {}
+  const resumeLabel =
+    resumeTime > 5
+      ? `${Math.floor(resumeTime / 60)}:${String(Math.floor(resumeTime % 60)).padStart(2, "0")}`
+      : "";
+
+  const handleQuickPdf = async (kind: "notes" | "dpp") => {
+    if (!ensureAccessOrRedirect()) return;
+    if (loadingKind) return;
+
+    const newTab = window.open("", "_blank");
+    if (newTab) newTab.opener = null;
+
+    setLoadingKind(kind);
+    try {
+      const pdfs = getPdfsFromContent(content, kind === "dpp");
+      const first = pdfs[0];
+      const finalUrl = await resolveSchedulePdfUrl(
+        batchId,
+        subjectId,
+        content._id,
+        first?.homeworkId,
+        kind === "dpp",
+        0,
+        first?.url || "",
+      );
+
+      if (
+        finalUrl &&
+        (finalUrl.includes(".pdf") || finalUrl.includes(".doc") || finalUrl.startsWith("http"))
+      ) {
+        addStudyXp(1);
+        if (newTab) newTab.location.href = finalUrl;
+        else window.open(finalUrl, "_blank", "noopener,noreferrer");
+      } else {
+        if (newTab) newTab.close();
+        onSwitchTab(kind === "dpp" ? "DppNotes" : "notes");
+      }
+    } catch {
+      if (newTab) newTab.close();
+      onSwitchTab(kind === "dpp" ? "DppNotes" : "notes");
+    } finally {
+      setLoadingKind(null);
+    }
+  };
+
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 10 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.18, delay: Math.min(index * 0.025, 0.25) }}
+      className={`group flex items-center gap-3 sm:gap-4 p-3 sm:p-4 rounded-[18px] bg-card border transition-all duration-150 ${
+        done
+          ? "border-green-500/40"
+          : "border-border/80 hover:border-primary/70"
+      }`}
+      data-testid={`card-video-${content._id}`}
+    >
+      {/* Left: Small video thumbnail with center accent play button */}
+      <Link
+        href={watchUrl}
+        onClick={() => addStudyXp(2)}
+        className="relative w-28 sm:w-36 aspect-video rounded-xl overflow-hidden flex-shrink-0 bg-secondary block"
+      >
+        {thumb ? (
+          <img
+            src={thumb}
+            alt={title}
+            loading="lazy"
+            referrerPolicy="no-referrer"
+            className={`w-full h-full object-cover transition-transform duration-300 group-hover:scale-105 ${
+              done ? "opacity-60" : ""
+            }`}
+          />
+        ) : (
+          <div className="w-full h-full bg-gradient-to-br from-secondary to-card flex items-center justify-center">
+            <Play className="w-6 h-6 text-muted-foreground/50" />
+          </div>
+        )}
+
+        <div className="absolute inset-0 bg-black/20 group-hover:bg-black/10 transition-colors flex items-center justify-center">
+          <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-full bg-primary text-primary-foreground flex items-center justify-center shadow-lg group-hover:scale-105 transition-transform">
+            <Play className="w-4 h-4 sm:w-5 sm:h-5 fill-current ml-0.5" />
+          </div>
+        </div>
+
+        {(done || resumePct > 0) && (
+          <div className="absolute bottom-0 inset-x-0 h-1 bg-black/40">
+            <div
+              className={`h-full transition-all ${done ? "bg-green-500" : "bg-primary"}`}
+              style={{ width: `${done ? 100 : resumePct}%` }}
+            />
+          </div>
+        )}
+      </Link>
+
+      {/* Middle: Lecture number + duration + title */}
+      <Link
+        href={watchUrl}
+        onClick={() => addStudyXp(2)}
+        className="flex-1 min-w-0 block no-underline text-inherit"
+      >
+        <div className="flex items-center gap-2 sm:gap-2.5 flex-wrap">
+          <span className="text-[11px] sm:text-xs font-medium uppercase tracking-wider text-muted-foreground tabular-nums">
+            LECTURE {index + 1}
+          </span>
+          {dur && (
+            <span className="text-[11px] sm:text-xs font-semibold font-mono text-primary tabular-nums">
+              {dur}
+            </span>
+          )}
+          {!done && resumeLabel && (
+            <span className="text-[11px] text-muted-foreground tabular-nums">
+              · {resumeLabel}
+            </span>
+          )}
+          <button
+            type="button"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              toggle({ id: content._id, type: "video", batchId, subjectId, topicId, title });
+            }}
+            title={done ? "Completed" : "Mark done"}
+            aria-label={done ? "Mark lecture incomplete" : "Mark lecture done"}
+            className={`inline-flex items-center gap-1 text-[11px] font-medium transition-colors cursor-pointer ${
+              done
+                ? "text-green-500"
+                : "text-muted-foreground/70 hover:text-green-500"
+            }`}
+          >
+            <CheckCircle2 className="w-3.5 h-3.5" />
+            {done && <span className="hidden sm:inline">Done</span>}
+          </button>
+        </div>
+
+        <h3
+          className={`font-display text-[14.5px] sm:text-[16px] font-semibold leading-snug mt-1 line-clamp-2 transition-colors ${
+            done
+              ? "text-muted-foreground line-through"
+              : "text-foreground group-hover:text-primary"
+          }`}
+        >
+          {title}
+        </h3>
+      </Link>
+
+      {/* Right: Stacked NOTES and DPP pill buttons */}
+      <div className="flex flex-col gap-1.5 flex-shrink-0">
+        <button
+          type="button"
+          onClick={() => handleQuickPdf("notes")}
+          disabled={loadingKind !== null}
+          className="px-2.5 sm:px-3 py-1.5 rounded-full border border-border/90 bg-secondary/70 hover:border-primary/70 hover:text-primary text-[10.5px] sm:text-[11px] font-semibold uppercase tracking-wide inline-flex items-center justify-center gap-1.5 text-muted-foreground transition-colors whitespace-nowrap min-w-[74px] sm:min-w-[84px] cursor-pointer"
+        >
+          {loadingKind === "notes" ? (
+            <Loader2 className="w-3 h-3 animate-spin" />
+          ) : (
+            <FileText className="w-3 h-3 flex-shrink-0" />
+          )}
+          NOTES
+        </button>
+
+        <button
+          type="button"
+          onClick={() => handleQuickPdf("dpp")}
+          disabled={loadingKind !== null}
+          className="px-2.5 sm:px-3 py-1.5 rounded-full border border-border/90 bg-secondary/70 hover:border-primary/70 hover:text-primary text-[10.5px] sm:text-[11px] font-semibold uppercase tracking-wide inline-flex items-center justify-center gap-1.5 text-muted-foreground transition-colors whitespace-nowrap min-w-[74px] sm:min-w-[84px] cursor-pointer"
+        >
+          {loadingKind === "dpp" ? (
+            <Loader2 className="w-3 h-3 animate-spin" />
+          ) : (
+            <ListChecks className="w-3 h-3 flex-shrink-0" />
+          )}
+          DPP
+        </button>
+      </div>
+    </motion.div>
+  );
+}
+
+/* ── Videos ── */
+function VideosTabContent({
+  batchId,
+  subjectId,
+  topicId,
+  contentType,
+  onSwitchTab,
+}: TabContentProps & { onSwitchTab: (tab: TabKey) => void }) {
+  const { data, isLoading, isError, refetch } = useAllTopicContents(
+    batchId,
+    subjectId,
+    topicId,
+    contentType,
+  );
 
   if (isLoading) {
     return (
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6 mt-6">
-        {Array.from({ length: 8 }).map((_, i) => (
-          <div key={i} className="flex flex-col gap-3">
-            <Skeleton className="w-full aspect-video rounded-xl" />
-            <Skeleton className="h-5 w-3/4" />
-            <Skeleton className="h-4 w-1/3" />
+      <div className="flex flex-col gap-3.5 mt-4">
+        {Array.from({ length: 5 }).map((_, i) => (
+          <div
+            key={i}
+            className="flex items-center gap-4 p-3.5 rounded-[18px] border border-border/70 bg-card"
+          >
+            <Skeleton className="w-28 sm:w-36 aspect-video rounded-xl flex-shrink-0" />
+            <div className="flex-1 space-y-2 min-w-0">
+              <Skeleton className="h-3 w-28" />
+              <Skeleton className="h-4 w-full" />
+              <Skeleton className="h-4 w-2/3" />
+            </div>
+            <div className="flex flex-col gap-1.5 flex-shrink-0">
+              <Skeleton className="h-7 w-20 rounded-full" />
+              <Skeleton className="h-7 w-20 rounded-full" />
+            </div>
           </div>
         ))}
       </div>
@@ -656,7 +800,9 @@ function VideosTabContent({ batchId, subjectId, topicId, contentType }: TabConte
       <div className="flex flex-col items-center justify-center py-16 gap-4 text-center">
         <AlertCircle className="w-10 h-10 text-destructive" />
         <p className="text-muted-foreground">Failed to load content.</p>
-        <Button onClick={() => refetch()} variant="outline" size="sm">Retry</Button>
+        <Button onClick={() => refetch()} variant="outline" size="sm">
+          Retry
+        </Button>
       </div>
     );
   }
@@ -665,192 +811,230 @@ function VideosTabContent({ batchId, subjectId, topicId, contentType }: TabConte
 
   if (items.length === 0) {
     return (
-      <div className="flex flex-col items-center justify-center py-16 text-center text-muted-foreground">
+      <div className="flex flex-col items-center justify-center py-16 text-center text-muted-foreground bg-card rounded-[18px] border border-border/60 mt-4">
         <Play className="w-12 h-12 mb-4 opacity-30" />
-        <p className="text-lg font-medium">No videos available for this topic.</p>
+        <p className="text-base font-medium">No lectures available for this topic.</p>
       </div>
     );
   }
 
   return (
-    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6 mt-6">
-      {items.map((content, index) => {
-        const vid = content.videoDetails;
-        const thumb = getVideoThumb(vid);
-        const dur = vid?.duration ? String(vid.duration) : "";
-        const title = vid?.name ?? content.topic ?? "Lecture Video";
-        const dateStr = content.date
-          ? new Date(content.date).toLocaleDateString("en-IN", { day: "numeric", month: "short", year: "numeric" })
-          : null;
+    <div className="flex flex-col gap-3.5 mt-4">
+      {items.map((content, index) => (
+        <LectureRowCard
+          key={content._id}
+          content={content}
+          index={index}
+          batchId={batchId}
+          subjectId={subjectId}
+          topicId={topicId}
+          onSwitchTab={onSwitchTab}
+        />
+      ))}
+    </div>
+  );
+}
 
-        const watchUrl = `/watch?batchId=${encodeURIComponent(batchId)}&subjectId=${encodeURIComponent(subjectId)}&childId=${encodeURIComponent(content._id)}`;
-        const done = isCompleted(content._id);
+/* ── DPP Quiz tab ── */
+function DppQuizTabContent({
+  batchId,
+  subjectId,
+  topicId,
+}: {
+  batchId: string;
+  subjectId: string;
+  topicId: string;
+}) {
+  const { data, isLoading, isError, refetch } = useDppList(batchId, subjectId, topicId);
+  const { ensureAccessOrRedirect } = useVerifiedAccess();
+  const [, setLocation] = useLocation();
 
-        let resumeTime = 0;
-        let resumePct = 0;
-        try {
-          const raw = localStorage.getItem(`pw-resume-${content._id}`);
-          if (raw) {
-            if (raw.startsWith("{")) {
-              const parsed = JSON.parse(raw);
-              resumeTime = Number(parsed?.time) || 0;
-              const d = Number(parsed?.duration) || 0;
-              if (d > 0 && resumeTime > 5) resumePct = Math.min(100, Math.round((resumeTime / d) * 100));
-            } else {
-              resumeTime = parseFloat(raw) || 0;
-            }
-          }
-        } catch {}
-        const resumeLabel = resumeTime > 5
-          ? `${Math.floor(resumeTime / 60)}:${String(Math.floor(resumeTime % 60)).padStart(2, "0")}`
-          : "";
+  if (isLoading) {
+    return (
+      <div className="mt-4 flex flex-col gap-3">
+        {Array.from({ length: 4 }).map((_, i) => (
+          <Skeleton key={i} className="h-24 w-full rounded-[18px]" />
+        ))}
+      </div>
+    );
+  }
+
+  if (isError) {
+    return (
+      <div className="flex flex-col items-center justify-center py-16 gap-4 text-center">
+        <AlertCircle className="w-10 h-10 text-destructive" />
+        <p className="text-muted-foreground">Failed to load DPP quizzes.</p>
+        <Button onClick={() => refetch()} variant="outline" size="sm">
+          Retry
+        </Button>
+      </div>
+    );
+  }
+
+  const quizzes: DppQuizItem[] = Array.isArray(data?.data) ? data.data.filter(Boolean) : [];
+
+  if (quizzes.length === 0) {
+    return (
+      <div className="flex flex-col items-center justify-center py-16 text-center text-muted-foreground bg-card rounded-[18px] border border-border/60 mt-4">
+        <ListChecks className="w-12 h-12 mb-4 opacity-30" />
+        <p className="text-base font-medium">No DPP quizzes available for this topic.</p>
+      </div>
+    );
+  }
+
+  const openQuiz = (item: DppQuizItem) => {
+    if (!ensureAccessOrRedirect()) return;
+    const details = item.dppQuizDetails;
+    const test = details?.test;
+    if (!test?._id) return;
+    const params = new URLSearchParams({
+      batchId,
+      scheduleId: details.scheduleId || item._id,
+      testId: test._id,
+      tag: details.tag || "Start",
+      isFreeTest: String(Boolean(details.isFree)),
+      title: test.name || "DPP Quiz",
+    });
+    setLocation(`/dpp-quiz?${params.toString()}`);
+  };
+
+  return (
+    <div className="mt-4 flex flex-col gap-3">
+      {quizzes.map((item, idx) => {
+        const details = item.dppQuizDetails;
+        const test = details?.test;
+        if (!test) return null;
+        const statusText =
+          details.testStudentMapping?.testActivityStatus || details.tag || "Start";
 
         return (
-          <Link
-            key={content._id}
-            href={watchUrl}
-            onClick={() => addStudyXp(2)}
-            className="block text-inherit no-underline"
+          <motion.div
+            key={item._id}
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.16, delay: Math.min(idx * 0.03, 0.25) }}
+            className="flex items-center justify-between gap-4 p-4 rounded-[18px] bg-card border border-border/80 hover:border-primary/70 transition-all"
           >
-            <motion.div
-              initial={{ opacity: 0, y: 16 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.25, delay: index * 0.04 }}
-              className={`group flex flex-col bg-card rounded-xl border overflow-hidden transition-colors cursor-pointer ${
-                done ? "border-green-500/40" : "border-border/50 hover:border-primary/50"
-              }`}
-              data-testid={`card-video-${content._id}`}
-            >
-              <div className="relative aspect-video bg-muted overflow-hidden">
-                {thumb ? (
-                  <img
-                    src={thumb}
-                    alt={title}
-                    loading="lazy"
-                    className={`w-full h-full object-cover transition-transform duration-500 group-hover:scale-105 ${done ? "opacity-60" : ""}`}
-                  />
-                ) : (
-                  <div className="w-full h-full bg-gradient-to-br from-secondary to-background flex items-center justify-center">
-                    <Play className="w-10 h-10 text-muted-foreground opacity-40" />
-                  </div>
-                )}
-                
-                <div className="absolute inset-0 bg-black/30 group-hover:bg-black/10 transition-colors flex items-center justify-center">
-                  <div className="w-10 h-10 rounded-full bg-primary/90 text-primary-foreground flex items-center justify-center opacity-0 scale-75 group-hover:opacity-100 group-hover:scale-100 transition-all duration-300">
-                    <Play className="w-4 h-4 fill-current ml-0.5" />
-                  </div>
-                </div>
-                {done && (
-                  <div className="absolute inset-0 flex items-center justify-center bg-black/30 pointer-events-none">
-                    <div className="w-12 h-12 rounded-full bg-green-500/90 flex items-center justify-center">
-                      <CheckCircle2 className="w-6 h-6 text-white fill-white" />
-                    </div>
-                  </div>
-                )}
-                {!done && resumeLabel && (
-                  <div className="absolute bottom-2 left-2 bg-violet-600/90 backdrop-blur-sm px-2 py-0.5 rounded text-[11px] font-medium text-white">
-                    Resume • {resumeLabel}
-                  </div>
-                )}
-                {dur && (
-                  <div className="absolute bottom-2 right-2 bg-black/80 px-2 py-0.5 rounded text-xs font-medium text-white flex items-center gap-1">
-                    <Clock className="w-3 h-3" />
-                    {dur}
-                  </div>
-                )}
-                {(done || resumePct > 0) && (
-                  <div className="absolute bottom-0 inset-x-0 h-1 bg-black/40">
-                    <div
-                      className={`h-full transition-all ${done ? "bg-green-500" : "bg-violet-500"}`}
-                      style={{ width: `${done ? 100 : resumePct}%` }}
-                    />
-                  </div>
-                )}
+            <div className="flex items-center gap-3.5 min-w-0 flex-1">
+              <div className="w-11 h-11 rounded-xl bg-secondary border border-border/50 flex items-center justify-center flex-shrink-0 text-primary">
+                <ListChecks className="w-5 h-5" />
               </div>
-              <div className="p-4 flex flex-col gap-1.5">
-                <h3 className={`font-semibold text-sm leading-snug line-clamp-2 transition-colors ${done ? "text-muted-foreground line-through" : "group-hover:text-primary"}`}>
-                  {title}
+              <div className="min-w-0 flex-1">
+                <h3 className="font-display text-[15px] sm:text-[16px] font-semibold text-foreground truncate">
+                  {test.name}
                 </h3>
-                {dateStr && (
-                  <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                    <Calendar className="w-3 h-3 flex-shrink-0" />
-                    {dateStr}
-                  </div>
-                )}
-                <div className="mt-1 flex gap-1.5">
-                  <button
-                    onClick={(e) => {
-                      e.preventDefault();
-                      e.stopPropagation();
-                      toggle({ id: content._id, type: "video", batchId, subjectId, topicId, title });
-                    }}
-                    className={`flex-1 flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold border transition-all cursor-pointer ${
-                      done
-                        ? "bg-green-500/15 text-green-500 border-green-500/30 hover:bg-green-500/25"
-                        : "bg-muted hover:bg-muted/80 text-muted-foreground border-border/40 hover:border-green-500/40 hover:text-green-600"
-                    }`}
-                  >
-                    <CheckCircle2 className="w-3.5 h-3.5" />
-                    {done ? "Completed" : "Mark Done"}
-                  </button>
+                <div className="flex items-center gap-3.5 mt-1 text-xs text-muted-foreground tabular-nums flex-wrap">
+                  <span className="inline-flex items-center gap-1">
+                    <HelpCircle className="w-3.5 h-3.5" />
+                    {test.totalQuestions} Qs
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <Trophy className="w-3.5 h-3.5" />
+                    {test.totalMarks} Marks
+                  </span>
+                  <span className="inline-flex items-center gap-1">
+                    <Timer className="w-3.5 h-3.5" />
+                    {test.maxDuration}m
+                  </span>
                 </div>
               </div>
-            </motion.div>
-          </Link>
+            </div>
+
+            <Button
+              size="sm"
+              onClick={() => openQuiz(item)}
+              className="rounded-full px-4 flex-shrink-0 cursor-pointer"
+            >
+              {statusText === "Resume"
+                ? "Resume"
+                : statusText.toLowerCase().includes("complete") || details.isReattempted
+                  ? "Reattempt"
+                  : "Start Quiz"}
+            </Button>
+          </motion.div>
         );
       })}
     </div>
   );
 }
 
-interface TabContentProps2 {
-  batchId: string;
-  subjectId: string;
-  topicId: string;
-  topicName: string;
-  activeTab: TabKey;
-}
-
-function TabContent({ batchId, subjectId, topicId, topicName, activeTab }: TabContentProps2) {
-  if (activeTab === "videos") {
-    return <VideosTabContent batchId={batchId} subjectId={subjectId} topicId={topicId} contentType="videos" />;
-  }
-  return <NotesTabContent batchId={batchId} subjectId={subjectId} topicId={topicId} contentType={activeTab} />;
-}
-
 export default function Topic() {
-  const { batchId, subjectId, topicId } = useParams<{ batchId: string; subjectId: string; topicId: string }>();
+  const { batchId, subjectId, topicId } = useParams<{
+    batchId: string;
+    subjectId: string;
+    topicId: string;
+  }>();
   const [activeTab, setActiveTab] = useState<TabKey>("videos");
 
   const sp = new URLSearchParams(window.location.search);
   const fromMix = sp.get("fromMix") ?? "";
   const safeDecode = (s: string) => {
-    try { return decodeURIComponent(s); } catch { return s; }
+    try {
+      return decodeURIComponent(s);
+    } catch {
+      return s;
+    }
   };
   const fromMixName = safeDecode(sp.get("fromMixName") ?? "");
   const fromMixSubject = safeDecode(sp.get("fromMixSubject") ?? "");
 
+  const queryClient = useQueryClient();
   const { data: batchData } = useBatchDetails(batchId!);
   const { data: topicsData } = useTopics(batchId!, subjectId!, 1);
+  const { data: videosData } = useAllTopicContents(batchId!, subjectId!, topicId!, "videos");
 
   const batchName = batchData?.data?.name || "Batch";
-  const subjectName = fromMixSubject || (Array.isArray(batchData?.data?.subjects) ? batchData.data.subjects.find(s => s._id === subjectId)?.subject : undefined) || "Subject";
-  const topicName = (Array.isArray(topicsData?.data) ? topicsData.data.find(t => t._id === topicId)?.name : undefined) || "Topic";
+  const subjectObj = Array.isArray(batchData?.data?.subjects)
+    ? batchData.data.subjects.find((s) => s._id === subjectId)
+    : undefined;
+  const baseSubjectName = fromMixSubject || subjectObj?.subject || "Subject";
+  const teacherNames = Array.isArray(subjectObj?.teacherIds)
+    ? subjectObj.teacherIds
+        .filter(Boolean)
+        .map((t) => `${t.firstName ?? ""} ${t.lastName ?? ""}`.trim())
+        .filter(Boolean)
+        .join(", ")
+    : "";
+  const subjectTitle =
+    teacherNames && !/\bby\b/i.test(baseSubjectName)
+      ? `${baseSubjectName} By ${teacherNames}`
+      : baseSubjectName;
+
+  const cachedTopicObj = (() => {
+    const page1 = Array.isArray(topicsData?.data)
+      ? topicsData.data.find((t) => t._id === topicId)
+      : undefined;
+    if (page1) return page1;
+    const cachedPages = queryClient.getQueriesData<{ data?: TopicType[] }>({
+      queryKey: ["topics", batchId, subjectId],
+    });
+    for (const [, val] of cachedPages) {
+      const found = Array.isArray(val?.data)
+        ? val.data.find((t) => t._id === topicId)
+        : undefined;
+      if (found) return found;
+    }
+    return undefined;
+  })();
+  const topicObj = cachedTopicObj;
+  const topicName = topicObj?.name || "Topic";
+  const loadedVideoCount = Array.isArray(videosData?.data) ? videosData.data.length : 0;
+  const lectureCount = loadedVideoCount || topicObj?.videos || topicObj?.lectureVideos || 0;
 
   usePageMeta({
-    title: `${topicName} — ${subjectName} | Free PW Videos & Notes`,
-    description: `Watch ${topicName} video lectures in ${subjectName} (${batchName}) on YOUR STUDY. Open notes and DPP sheets.`,
+    title: `${topicName} — ${baseSubjectName} | Free PW Videos & Notes`,
+    description: `Watch ${topicName} video lectures in ${baseSubjectName} (${batchName}) on YOUR STUDY. Open notes and DPP sheets.`,
     canonical: `/batch/${batchId}/subject/${subjectId}/topic/${topicId}`,
     schema: breadcrumbSchema([
       { label: "Home", href: "/" },
       { label: batchName, href: `/batch/${batchId}` },
-      { label: subjectName, href: `/batch/${batchId}/subject/${subjectId}` },
+      { label: baseSubjectName, href: `/batch/${batchId}/subject/${subjectId}` },
       { label: topicName },
     ]),
   });
 
   const subjectHref = fromMix
-    ? `/batch/${batchId}/subject/${subjectId}?fromMix=${fromMix}&fromMixName=${encodeURIComponent(fromMixName)}&fromMixSubject=${encodeURIComponent(subjectName)}`
+    ? `/batch/${batchId}/subject/${subjectId}?fromMix=${fromMix}&fromMixName=${encodeURIComponent(fromMixName)}&fromMixSubject=${encodeURIComponent(baseSubjectName)}`
     : `/batch/${batchId}/subject/${subjectId}`;
 
   const breadcrumbs = fromMix
@@ -858,39 +1042,48 @@ export default function Topic() {
         { label: "Home", href: "/" },
         { label: "My Mix", href: "/my-mix" },
         { label: fromMixName || "Mix", href: `/my-mix/${fromMix}` },
-        { label: subjectName, href: subjectHref },
+        { label: baseSubjectName, href: subjectHref },
         { label: topicName },
       ]
     : [
         { label: "Home", href: "/" },
         { label: batchName, href: `/batch/${batchId}` },
-        { label: subjectName, href: `/batch/${batchId}/subject/${subjectId}` },
+        { label: baseSubjectName, href: `/batch/${batchId}/subject/${subjectId}` },
         { label: topicName },
       ];
 
   return (
     <Layout breadcrumbs={breadcrumbs}>
-      <div className="mb-6 sm:mb-8">
-        <h1 className="text-2xl sm:text-4xl font-extrabold tracking-tight mb-2">{topicName}</h1>
-        <p className="text-base sm:text-lg text-muted-foreground">Watch lectures, review notes, and practice DPP sheets.</p>
+      {/* Editorial Serif Chapter Header matching Photo 3 */}
+      <div className="mb-5">
+        <h1 className="font-serif text-[28px] sm:text-[38px] font-normal leading-tight tracking-[-0.01em] text-foreground">
+          {topicName}
+        </h1>
+        <p className="text-sm text-muted-foreground mt-1.5 tabular-nums">
+          {lectureCount} {lectureCount === 1 ? "lecture" : "lectures"} · {subjectTitle}
+        </p>
       </div>
 
-      <div className="flex gap-1 p-1 bg-muted rounded-xl w-full sm:w-fit mb-2 overflow-x-auto">
-        {TABS.map(({ key, label, icon: Icon }) => (
-          <button
-            key={key}
-            onClick={() => setActiveTab(key)}
-            data-testid={`tab-${key}`}
-            className={`flex items-center gap-1.5 sm:gap-2 px-3 sm:px-4 py-2 rounded-lg text-sm font-medium transition-all whitespace-nowrap flex-1 sm:flex-none justify-center sm:justify-start ${
-              activeTab === key
-                ? "bg-background text-foreground shadow-sm"
-                : "text-muted-foreground hover:text-foreground"
-            }`}
-          >
-            <Icon className="w-4 h-4 flex-shrink-0" />
-            {label}
-          </button>
-        ))}
+      {/* Filter Pills Tab Row matching Photo 3 */}
+      <div className="flex items-center gap-1.5 sm:gap-2 mb-5 overflow-x-auto pb-1">
+        {TABS.map(({ key, label }) => {
+          const active = activeTab === key;
+          return (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setActiveTab(key)}
+              data-testid={`tab-${key}`}
+              className={`px-4 sm:px-5 py-2 rounded-full text-sm transition-all whitespace-nowrap shrink-0 cursor-pointer ${
+                active
+                  ? "bg-primary text-primary-foreground font-semibold shadow-sm"
+                  : "text-muted-foreground hover:text-foreground hover:bg-secondary/70 font-medium"
+              }`}
+            >
+              {label}
+            </button>
+          );
+        })}
       </div>
 
       <AnimatePresence mode="wait">
@@ -901,13 +1094,28 @@ export default function Topic() {
           exit={{ opacity: 0, y: -4 }}
           transition={{ duration: 0.15, ease: "easeOut" }}
         >
-          <TabContent
-            batchId={batchId!}
-            subjectId={subjectId!}
-            topicId={topicId!}
-            topicName={topicName}
-            activeTab={activeTab}
-          />
+          {activeTab === "videos" ? (
+            <VideosTabContent
+              batchId={batchId!}
+              subjectId={subjectId!}
+              topicId={topicId!}
+              contentType="videos"
+              onSwitchTab={setActiveTab}
+            />
+          ) : activeTab === "DppQuiz" ? (
+            <DppQuizTabContent
+              batchId={batchId!}
+              subjectId={subjectId!}
+              topicId={topicId!}
+            />
+          ) : (
+            <NotesTabContent
+              batchId={batchId!}
+              subjectId={subjectId!}
+              topicId={topicId!}
+              contentType={activeTab}
+            />
+          )}
         </motion.div>
       </AnimatePresence>
     </Layout>

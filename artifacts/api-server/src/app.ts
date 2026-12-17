@@ -125,6 +125,8 @@ const ROOT_PROXY_PREFIXES = [
   "/streama-proxy",
   "/batches",
   "/pw-proxy",
+  "/test-start",
+  "/test-submit",
 ];
 
 // API routes (protected so only requests originating from this website can consume them)

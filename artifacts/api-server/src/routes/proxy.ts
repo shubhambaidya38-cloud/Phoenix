@@ -5,12 +5,27 @@ import { db, siteSettingsTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { resolvePdfKey, getResolverDiagnostics } from "../lib/pdfResolver";
 import { resolveStreamWithVidcloud } from "../lib/streamResolver";
-import { resolveWithOwnPwTokens } from "../lib/ownStreamResolver";
 import {
+  resolveWithOwnPwTokens,
+  getActivePwTokensForBatch,
+  buildPwHeaders,
+} from "../lib/ownStreamResolver";
+import {
+  getKnownClearKeys,
+  rememberClearKeys,
   resolveWithDynamicResolvers,
   decodePwMarcoV1Node,
   decryptPwMarcoV2Node,
 } from "../lib/dynamicStreamResolver";
+import {
+  extractCookieHeader,
+  fetchPwMarcoJson,
+  fetchPwMarcoProxyFallback,
+  fetchPwMarcoTestPaper,
+  getPwMarcoBaseUrl,
+  getPwMarcoGuestCookie,
+  invalidatePwMarcoFallbackCache,
+} from "../lib/pwMarcoFallback";
 import { applySiteCors } from "../lib/siteGuard";
 
 const proxyRouter = Router();
@@ -54,20 +69,6 @@ let cachedPwMarcoUrl = DEFAULT_PWMARCO_URL;
 let cachedPwMarcoAt = 0;
 let latestPwMarcoCookie = "";
 
-function extractCookieHeader(headers: Headers): string {
-  const rawList: string[] =
-    typeof (headers as any).getSetCookie === "function"
-      ? (headers as any).getSetCookie()
-      : headers.get("set-cookie")
-        ? [headers.get("set-cookie")!]
-        : [];
-  return rawList
-    .flatMap((entry) => entry.split(/,(?=\s*[A-Za-z0-9_.-]+=)/))
-    .map((part) => part.split(";")[0]?.trim())
-    .filter(Boolean)
-    .join("; ");
-}
-
 function rewriteM3u8Manifest(manifestText: string, baseHref: string, cookieStr?: string): string {
   const isPwMarco = baseHref.includes("pwmarco");
   return manifestText
@@ -104,6 +105,7 @@ function rewriteM3u8Manifest(manifestText: string, baseHref: string, cookieStr?:
 export function invalidatePwMarcoUrlCache(): void {
   cachedPwMarcoAt = 0;
   latestPwMarcoCookie = "";
+  invalidatePwMarcoFallbackCache();
 }
 
 export async function getPwMarcoUrl(): Promise<string> {
@@ -111,19 +113,9 @@ export async function getPwMarcoUrl(): Promise<string> {
   if (now - cachedPwMarcoAt < 30_000) {
     return cachedPwMarcoUrl;
   }
-  try {
-    const [setting] = await db
-      .select()
-      .from(siteSettingsTable)
-      .where(eq(siteSettingsTable.key, "pwmarco_url"));
-    const raw = typeof setting?.value === "string" ? setting.value.trim() : "";
-    const normalized = /^https?:\/\//i.test(raw) ? raw.replace(/\/+$/, "") : DEFAULT_PWMARCO_URL;
-    cachedPwMarcoUrl = normalized;
-    cachedPwMarcoAt = now;
-    return normalized;
-  } catch {
-    return DEFAULT_PWMARCO_URL;
-  }
+  cachedPwMarcoUrl = await getPwMarcoBaseUrl();
+  cachedPwMarcoAt = now;
+  return cachedPwMarcoUrl;
 }
 
 const CDN_HOSTS = [
@@ -141,7 +133,15 @@ const CDN_HOSTS = [
   "pwmarco.site",
   "studybeepro.site",
 ];
-const PDF_HOSTS = ["static.pw.live", "pw.live", "cdn.pw.live", "d2bps9p1kiy4ka.cloudfront.net", "testwave.cc"];
+const PDF_HOSTS = [
+  "static.pw.live",
+  "pw.live",
+  "cdn.pw.live",
+  "d2bps9p1kiy4ka.cloudfront.net",
+  "testwave.cc",
+  "pwmarco.xyz",
+  "web.pwmarco.xyz",
+];
 
 function isAllowedCdnHost(hostname: string): boolean {
   return CDN_HOSTS.some((h) => hostname === h || hostname.endsWith(`.${h}`));
@@ -389,8 +389,12 @@ proxyRouter.get("/streamvideo-proxy", async (req, res) => {
   try {
     let upstream: Response | null = null;
     for (const headers of STREAMVIDEO_HEADERS) {
-      const resp = await fetch(fullUrl, { headers });
-      if (resp.status !== 403) { upstream = resp; break; }
+      try {
+        const resp = await fetch(fullUrl, { headers, signal: AbortSignal.timeout(12000) });
+        if (resp.status !== 403) { upstream = resp; break; }
+      } catch {
+        // try next header variant
+      }
     }
 
     applySiteCors(req, res);
@@ -560,14 +564,301 @@ proxyRouter.get("/own-stream-url", async (req, res) => {
       refreshInMs: refreshInMs ?? null,
     });
   } catch (err: any) {
-    req.log.error({ err }, "own-stream-url failed");
-    res.status(502).json({ success: false, error: err?.message || "Own resolver failed" });
+    req.log.warn({ err }, "own-stream-url failed");
+    res.status(404).json({ success: false, error: err?.message || "Own resolver unavailable" });
   }
 });
 
-// ── pwmarco primary stream URL proxy (dynamic resolvers + cache + fallback) ───
+const BATCH_SUBJECT_CACHE = new Map<string, { subjectIds: string[]; expiresAt: number }>();
+
+function normalizeEpochMs(rawVal: unknown): number | null {
+  const num = Number(rawVal);
+  if (!Number.isFinite(num) || num <= 1_000_000_000) return null;
+  return num < 1_000_000_000_000 ? num * 1000 : num;
+}
+
+async function resolveFastStreamCandidates(params: {
+  batchId: string;
+  subjectId: string;
+  lectureId: string;
+  scheduleId: string;
+  title?: string;
+  forceRefresh?: boolean;
+  preferredSource?: string;
+}) {
+  const { batchId, subjectId, lectureId, scheduleId, title, forceRefresh, preferredSource } = params;
+  const base = await getPwMarcoUrl();
+
+  let effectiveSubjectId = subjectId;
+  if (!effectiveSubjectId && batchId) {
+    const cached = BATCH_SUBJECT_CACHE.get(batchId);
+    if (cached && cached.expiresAt > Date.now() && cached.subjectIds.length > 0) {
+      effectiveSubjectId = cached.subjectIds[0];
+    } else {
+      try {
+        const pwApi = await getPwApiUrl();
+        const bRes = await fetch(`${pwApi}/v3/batches/${encodeURIComponent(batchId)}/details`, {
+          signal: AbortSignal.timeout(2500),
+        });
+        if (bRes.ok) {
+          const bJson: any = await bRes.json();
+          const ids = (Array.isArray(bJson?.data?.subjects) ? bJson.data.subjects : [])
+            .filter((s: any) => s?._id && !String(s?.slug || "").includes("notices"))
+            .map((s: any) => String(s._id));
+          if (ids.length > 0) {
+            BATCH_SUBJECT_CACHE.set(batchId, { subjectIds: ids, expiresAt: Date.now() + 5 * 60_000 });
+            effectiveSubjectId = ids[0];
+          }
+        }
+      } catch {
+        // continue with empty subjectId
+      }
+    }
+  }
+
+  type FastCandidate = {
+    url: string;
+    clearKeys: Record<string, string> | null;
+    format: "dash" | "hls";
+    title: string;
+    source: string;
+    sourceId?: string | null;
+    expiresAt?: number | null;
+    expiresInMs?: number | null;
+    refreshInMs?: number | null;
+    signatureExpireAt?: number | null;
+    signatureRefreshAt?: number | null;
+    serverNow?: number | null;
+    sessionCookie?: string;
+  };
+
+  const racers: Promise<FastCandidate>[] = [];
+
+  // Racer 1: Configured Own PW Tokens (instant if enrolled)
+  if (batchId && lectureId) {
+    racers.push(
+      (async () => {
+        const own = await resolveWithOwnPwTokens({
+          batchId,
+          childId: lectureId,
+          videoId: lectureId,
+          forceRefresh,
+        });
+        if (!own?.url) throw new Error("own-token unavailable");
+        const now = Date.now();
+        const expiresInMs = own.signatureExpireAt ? Math.max(0, own.signatureExpireAt - now) : null;
+        return {
+          url: own.url,
+          clearKeys: null,
+          format: own.container === "DASH" ? "dash" : "hls",
+          title: title || "Lecture",
+          source: own.source,
+          expiresAt: own.signatureExpireAt ?? null,
+          expiresInMs,
+          refreshInMs: expiresInMs ? Math.max(15_000, Math.min(90_000, expiresInMs - 30_000)) : null,
+          signatureExpireAt: own.signatureExpireAt ?? null,
+        };
+      })(),
+    );
+  }
+
+  // Racer 2: web.pwmarco.xyz /api/lecture-stream with guest session cookie (~1.2s–5s)
+  racers.push(
+    (async () => {
+      const qs = new URLSearchParams({
+        batchId: batchId || "",
+        subjectId: effectiveSubjectId || "",
+        childId: lectureId,
+        title: title || "Lecture",
+      });
+      const r = await fetchPwMarcoJson(`/api/lecture-stream?${qs.toString()}`, {
+        referer: `${base}/watch?batchId=${encodeURIComponent(batchId || "")}`,
+        timeoutMs: 14000,
+      });
+      if (r.cookie) latestPwMarcoCookie = r.cookie;
+      const inner = r.data?.data ?? r.data;
+      const rawSrc =
+        inner?.url ||
+        inner?.mpd_url ||
+        inner?.m3u8_url ||
+        inner?.hls_url ||
+        inner?.videoUrl ||
+        r.data?.src ||
+        "";
+      if (!rawSrc || typeof rawSrc !== "string") {
+        throw new Error("lecture-stream empty");
+      }
+      const fullSrc = rawSrc.startsWith("http")
+        ? rawSrc
+        : `${base}${rawSrc.startsWith("/") ? "" : "/"}${rawSrc}`;
+      const isDash =
+        String(inner?.video_container || inner?.videoContainer || inner?.format || "").toLowerCase() === "dash" ||
+        fullSrc.toLowerCase().includes(".mpd");
+      let clearKeys: Record<string, string> | null = inner?.clearKeys || r.data?.clearKeys || null;
+      if (clearKeys && Object.keys(clearKeys).length > 0) {
+        rememberClearKeys(lectureId, clearKeys);
+      } else if (isDash) {
+        const known = getKnownClearKeys(lectureId);
+        if (known) {
+          clearKeys = known;
+        } else {
+          throw new Error("lecture-stream DASH missing clearKeys");
+        }
+      }
+      const sigExp = normalizeEpochMs(inner?.signatureExpireAt ?? inner?.expiresAt ?? r.data?.expiresAt);
+      const sigRef = normalizeEpochMs(inner?.signatureRefreshAt ?? inner?.refreshAt ?? r.data?.refreshAt);
+      const now = Date.now();
+      return {
+        url: fullSrc,
+        clearKeys,
+        format: isDash ? "dash" : "hls",
+        title: inner?.topic || inner?.title || title || "Lecture",
+        source: "pwmarco-lecture-stream",
+        sourceId: inner?.sourceId || null,
+        expiresAt: sigExp,
+        expiresInMs: sigExp ? Math.max(0, sigExp - now) : null,
+        refreshInMs: sigRef ? Math.max(15_000, sigRef - now) : null,
+        signatureExpireAt: sigExp,
+        signatureRefreshAt: sigRef,
+        serverNow: normalizeEpochMs(inner?.serverNow) ?? null,
+        sessionCookie: r.cookie || latestPwMarcoCookie,
+      };
+    })(),
+  );
+
+  // Racer 3: Dynamic Stream Resolvers (peedablu / custom admin APIs, 6.5s timeout)
+  if (batchId && lectureId) {
+    racers.push(
+      (async () => {
+        const dyn = await resolveWithDynamicResolvers({
+          batchId,
+          subjectId: effectiveSubjectId,
+          childId: lectureId,
+          lectureId,
+          scheduleId,
+          forceRefresh,
+        });
+        if (!dyn?.url) throw new Error("dynamic resolver unavailable");
+        let clearKeys = dyn.clearKeys;
+        if (clearKeys && Object.keys(clearKeys).length > 0) {
+          rememberClearKeys(lectureId, clearKeys);
+        } else if (dyn.format === "dash") {
+          const known = getKnownClearKeys(lectureId);
+          if (known) {
+            clearKeys = known;
+          } else {
+            throw new Error("dynamic resolver DASH missing clearKeys");
+          }
+        }
+        const resolvedUrl = dyn.url.startsWith("/") ? `${base}${dyn.url}` : dyn.url;
+        return {
+          url: resolvedUrl,
+          clearKeys,
+          format: dyn.format,
+          title: dyn.title,
+          source: dyn.source,
+          sourceId: dyn.raw?.vid || null,
+          expiresAt: dyn.signatureExpireAt ?? null,
+          expiresInMs: dyn.expiresInMs ?? null,
+          refreshInMs: dyn.refreshInMs ?? null,
+          signatureExpireAt:
+            dyn.signatureExpireAt ??
+            normalizeEpochMs(dyn.raw?.data?.signatureExpireAt ?? dyn.raw?.signatureExpireAt) ??
+            null,
+          signatureRefreshAt:
+            normalizeEpochMs(dyn.raw?.data?.signatureRefreshAt ?? dyn.raw?.signatureRefreshAt) ??
+            null,
+          serverNow: normalizeEpochMs(dyn.raw?.data?.serverNow ?? dyn.raw?.serverNow) ?? null,
+          sessionCookie: latestPwMarcoCookie || undefined,
+        };
+      })(),
+    );
+  }
+
+  // Racer 4: learnbyakp fast video API (~250ms–3s when supported)
+  if (batchId && lectureId) {
+    racers.push(
+      (async () => {
+        const qs = new URLSearchParams({
+          batchId,
+          childId: lectureId,
+          batch_id: batchId,
+          video_id: lectureId,
+          ...(effectiveSubjectId ? { subjectId: effectiveSubjectId, subject_id: effectiveSubjectId } : {}),
+        });
+        const resp = await fetch(`https://learnbyakp.onrender.com/api/video-url?${qs.toString()}`, {
+          headers: {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            Accept: "application/json, */*",
+            Referer: "https://learnbyakp.online/",
+            Origin: "https://learnbyakp.online",
+          },
+          signal: AbortSignal.timeout(4500),
+        });
+        if (!resp.ok) throw new Error(`akp HTTP ${resp.status}`);
+        const d: any = await resp.json().catch(() => null);
+        const url = d?.url || d?.directUrl || d?.streamUrl;
+        if (!url || typeof url !== "string") throw new Error("akp empty");
+        const isDash = url.toLowerCase().includes(".mpd");
+        let clearKeys: Record<string, string> | null = d?.clearKeys || null;
+        if (clearKeys && Object.keys(clearKeys).length > 0) {
+          rememberClearKeys(lectureId, clearKeys);
+        } else if (isDash) {
+          const known = getKnownClearKeys(lectureId);
+          if (known) {
+            clearKeys = known;
+          } else {
+            throw new Error("akp DASH missing clearKeys");
+          }
+        }
+        return {
+          url,
+          clearKeys,
+          format: isDash ? "dash" : "hls",
+          title: d?.topic || title || "Lecture",
+          source: "learnbyakp",
+        };
+      })(),
+    );
+  }
+
+  if (preferredSource) {
+    let preferredDone = false;
+    const markDone = () => {
+      preferredDone = true;
+    };
+    const delayedRacers = racers.map((p) =>
+      p.then((res) => {
+        if (res.source === preferredSource) {
+          markDone();
+          return res;
+        }
+        return new Promise<FastCandidate>((resolve) => {
+          const deadline = Date.now() + 2400;
+          const check = () => {
+            if (preferredDone || Date.now() >= deadline) {
+              resolve(res);
+            } else {
+              setTimeout(check, 80);
+            }
+          };
+          check();
+        });
+      }).catch((err) => {
+        // Don't hold alternates if preferredSource might be the one that failed;
+        // check timing gracefully via Promise.any fallback.
+        throw err;
+      }),
+    );
+    return Promise.any(delayedRacers);
+  }
+
+  return Promise.any(racers);
+}
+
+// ── pwmarco primary stream URL proxy (races all fast providers in parallel) ───
 proxyRouter.get("/pwmarco-primary-stream", async (req, res) => {
-  const { batchId, subjectId, lectureId, altLectureId, scheduleId, childId, videoId, refresh } = req.query as Record<string, string>;
+  const { batchId, subjectId, lectureId, scheduleId, childId, videoId, title, refresh, preferredSource } = req.query as Record<string, string>;
   const forceRefresh = refresh === "1" || refresh === "true";
 
   const effectiveBatchId = batchId || "";
@@ -577,204 +868,55 @@ proxyRouter.get("/pwmarco-primary-stream", async (req, res) => {
   }
   const effectiveLectureId = lectureId || childId || videoId || "";
   const effectiveScheduleId = scheduleId || childId || lectureId || "";
-  const effectiveAltLectureId = altLectureId || "";
 
   if (!effectiveLectureId) {
     res.status(400).json({ success: false, error: "Missing lectureId / childId" });
     return;
   }
 
-  const base = await getPwMarcoUrl();
-
-  // If subjectId is missing or was corrupted, auto-discover exact subject ID from schedule details or batch details
-  let subjectCandidates = [effectiveSubjectId].filter(Boolean);
-  if (subjectCandidates.length === 0 && effectiveBatchId && effectiveLectureId) {
-    try {
-      const pwApi = await getPwApiUrl();
-      const sRes = await fetch(`${pwApi}/v1/batches/${effectiveBatchId}/subject/any/schedule/${effectiveLectureId}/schedule-details`, {
-        signal: AbortSignal.timeout(3500),
-      });
-      if (sRes.ok) {
-        const sJson: any = await sRes.json();
-        const directSubId = sJson?.data?.batchSubjectId || sJson?.data?.subject?._id || sJson?.data?.subject?.slug;
-        if (directSubId && !subjectCandidates.includes(directSubId)) {
-          subjectCandidates.unshift(directSubId);
-        }
-      }
-    } catch (e: any) {
-      console.error("[primary-stream] auto-subject error:", e?.message);
-    }
-  }
-
-  if (subjectCandidates.length === 0 && effectiveBatchId) {
-    try {
-      const pwApi = await getPwApiUrl();
-      const bRes = await fetch(`${pwApi}/v3/batches/${effectiveBatchId}/details`, {
-        signal: AbortSignal.timeout(4000),
-      });
-      if (bRes.ok) {
-        const bJson: any = await bRes.json();
-        const subjects: any[] = bJson?.data?.subjects || [];
-        for (const s of subjects) {
-          if (s._id && !s.slug?.includes("notices")) {
-            subjectCandidates.push(s._id);
-            if (s.slug) subjectCandidates.push(s.slug);
-          }
-        }
-      }
-    } catch { }
-  }
-  if (subjectCandidates.length === 0) {
-    subjectCandidates = [""];
-  }
-
   res.setHeader("Cache-Control", "no-store");
-
-  for (const candidateSub of subjectCandidates) {
-    // 0. Dynamic resolvers (configured in Admin -> Stream APIs) + stream cache
-    const dynamicResolved = await resolveWithDynamicResolvers({
+  try {
+    const resolved = await resolveFastStreamCandidates({
       batchId: effectiveBatchId,
-      subjectId: candidateSub,
-      childId: effectiveLectureId,
+      subjectId: effectiveSubjectId,
       lectureId: effectiveLectureId,
       scheduleId: effectiveScheduleId,
+      title,
       forceRefresh,
+      preferredSource: preferredSource || undefined,
     });
-    if (dynamicResolved) {
-      const resolvedUrl = dynamicResolved.url.startsWith("/")
-        ? `${base}${dynamicResolved.url}`
-        : dynamicResolved.url;
-      res.json({
-        success: true,
-        data: {
-          url: resolvedUrl,
-          clearKeys: dynamicResolved.clearKeys,
-          format: dynamicResolved.format,
-          title: dynamicResolved.title,
-          sourceId: dynamicResolved.raw?.vid || null,
-          source: dynamicResolved.source,
-          expiresAt: dynamicResolved.signatureExpireAt ?? null,
-          expiresInMs: dynamicResolved.expiresInMs ?? null,
-          refreshInMs: dynamicResolved.refreshInMs ?? null,
-          signatureExpireAt:
-            dynamicResolved.signatureExpireAt ??
-            dynamicResolved.raw?.data?.signatureExpireAt ??
-            dynamicResolved.raw?.signatureExpireAt ??
-            null,
-          signatureRefreshAt:
-            dynamicResolved.raw?.data?.signatureRefreshAt ??
-            dynamicResolved.raw?.signatureRefreshAt ??
-            null,
-          serverNow:
-            dynamicResolved.raw?.data?.serverNow ??
-            dynamicResolved.raw?.serverNow ??
-            null,
-        },
-        ...(latestPwMarcoCookie ? { sessionCookie: latestPwMarcoCookie } : {}),
-      });
-      return;
-    }
-
-    const endpoints = [
-      `${base}/api/lecture-stream?${new URLSearchParams({
-        batchId: effectiveBatchId,
-        subjectId: candidateSub,
-        childId: effectiveLectureId,
-      }).toString()}`,
-      `${base}/api/primary-stream?${new URLSearchParams({
-        batchId: effectiveBatchId,
-        subjectId: candidateSub,
-        lectureId: effectiveLectureId,
-        altLectureId: effectiveAltLectureId,
-        scheduleId: effectiveScheduleId,
-      }).toString()}`,
-    ];
-
-    for (const url of endpoints) {
-      try {
-        const upstream = await fetch(url, {
-          headers: {
-            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-            "Referer": `${base}/watch?batchId=${effectiveBatchId}`,
-            "Accept": "application/json, text/plain, */*",
-          },
-          signal: AbortSignal.timeout(12000),
-        });
-
-        const cookieStr = extractCookieHeader(upstream.headers);
-        if (cookieStr) {
-          latestPwMarcoCookie = cookieStr;
-        }
-
-        const data: any = await upstream.json().catch(() => null);
-        let decoded: any = null;
-
-        if (data && typeof data === "object" && data.n && data.i && data.d) {
-          try {
-            decoded = decryptPwMarcoV2Node(data);
-          } catch (err: any) {
-            req.log.warn({ err }, "pwmarco v2 decryption error");
-          }
-        } else if (data && typeof data === "object" && data.v === "1" && typeof data.d === "string") {
-          try {
-            decoded = decodePwMarcoV1Node(data.d);
-          } catch (err: any) {
-            req.log.warn({ err }, "pwmarco v1 decryption error");
-          }
-        } else if (upstream.status === 200 && data) {
-          decoded = data;
-        }
-
-        const inner = decoded?.data ?? decoded;
-        const rawSrc =
-          inner?.url ||
-          inner?.mpd_url ||
-          inner?.m3u8_url ||
-          inner?.hls_url ||
-          inner?.videoUrl ||
-          decoded?.src ||
-          "";
-
-        if (rawSrc && typeof rawSrc === "string") {
-          const fullSrc = rawSrc.startsWith("http")
-            ? rawSrc
-            : `${base}${rawSrc.startsWith("/") ? "" : "/"}${rawSrc}`;
-          const isDash =
-            String(inner?.video_container || inner?.format || decoded?.format || "").toLowerCase() === "dash" ||
-            fullSrc.toLowerCase().includes(".mpd");
-          res.json({
-            success: true,
-            data: {
-              url: fullSrc,
-              clearKeys: inner?.clearKeys || decoded?.clearKeys || null,
-              format: isDash ? "dash" : "hls",
-              title: inner?.topic || inner?.title || decoded?.title || "Lecture",
-              sourceId: inner?.sourceId || decoded?.sourceId || null,
-              signatureExpireAt: inner?.signatureExpireAt ?? decoded?.signatureExpireAt ?? null,
-              signatureRefreshAt: inner?.signatureRefreshAt ?? decoded?.signatureRefreshAt ?? null,
-              serverNow: inner?.serverNow ?? decoded?.serverNow ?? null,
-            },
-            sessionCookie: cookieStr || latestPwMarcoCookie,
-          });
-          return;
-        }
-      } catch (err: any) {
-        // try next endpoint/candidate
-      }
-    }
+    const ck = resolved.sessionCookie || latestPwMarcoCookie || (await getPwMarcoGuestCookie());
+    res.json({
+      success: true,
+      data: {
+        url: resolved.url,
+        clearKeys: resolved.clearKeys,
+        format: resolved.format,
+        title: resolved.title,
+        sourceId: resolved.sourceId ?? null,
+        source: resolved.source,
+        expiresAt: resolved.expiresAt ?? null,
+        expiresInMs: resolved.expiresInMs ?? null,
+        refreshInMs: resolved.refreshInMs ?? null,
+        signatureExpireAt: resolved.signatureExpireAt ?? null,
+        signatureRefreshAt: resolved.signatureRefreshAt ?? null,
+        serverNow: resolved.serverNow ?? null,
+      },
+      ...(ck ? { sessionCookie: ck } : {}),
+    });
+  } catch {
+    res.status(404).json({ success: false, error: "Stream unavailable across candidates" });
   }
-
-  res.status(502).json({ success: false, error: "Stream resolution failed across candidates" });
-  return;
 });
 
 // ── pwmarco video URL proxy ───────────────────────────────────────────────────
 proxyRouter.get("/pwmarco-video-url", async (req, res) => {
-  const { batchId, childId, subjectId, urlType, videoId, topicId } = req.query as Record<string, string>;
+  const { batchId, childId, subjectId, urlType, videoId, topicId, refresh } = req.query as Record<string, string>;
+  const targetId = childId || videoId || "";
 
   // Check cached / known streams
-  if (childId && STREAM_CACHE.has(childId)) {
-    const cached = STREAM_CACHE.get(childId)!;
+  if (targetId && STREAM_CACHE.has(targetId)) {
+    const cached = STREAM_CACHE.get(targetId)!;
     res.json({
       success: true,
       data: {
@@ -787,21 +929,49 @@ proxyRouter.get("/pwmarco-video-url", async (req, res) => {
 
   const base = await getPwMarcoUrl();
 
-  // Try primary-stream first (new web.pwmarco.xyz API)
+  // Try dynamic resolvers first
+  if (batchId && targetId) {
+    const dynamicResolved = await resolveWithDynamicResolvers({
+      batchId,
+      subjectId: subjectId || "",
+      childId: targetId,
+      lectureId: targetId,
+      scheduleId: targetId,
+      forceRefresh: refresh === "1" || refresh === "true",
+    });
+    if (dynamicResolved) {
+      const resolvedUrl = dynamicResolved.url.startsWith("/")
+        ? `${base}${dynamicResolved.url}`
+        : dynamicResolved.url;
+      res.json({
+        success: true,
+        data: {
+          url: resolvedUrl,
+          clearKeys: dynamicResolved.clearKeys,
+          format: dynamicResolved.format,
+          title: dynamicResolved.title,
+        },
+        ...(latestPwMarcoCookie ? { sessionCookie: latestPwMarcoCookie } : {}),
+      });
+      return;
+    }
+  }
+
+  // Try primary-stream (web.pwmarco.xyz API)
   try {
-    const primUrl = `${base}/api/primary-stream?batchId=${encodeURIComponent(batchId || "")}&subjectId=${encodeURIComponent(subjectId || "")}&lectureId=${encodeURIComponent(childId || videoId || "")}&altLectureId=&scheduleId=${encodeURIComponent(childId || videoId || "")}`;
+    const primUrl = `${base}/api/primary-stream?batchId=${encodeURIComponent(batchId || "")}&subjectId=${encodeURIComponent(subjectId || "")}&lectureId=${encodeURIComponent(targetId)}&altLectureId=&scheduleId=${encodeURIComponent(targetId)}`;
     const primUpstream = await fetch(primUrl, {
       headers: {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
         "Referer": `${base}/watch?batchId=${encodeURIComponent(batchId || "")}`,
         "Accept": "application/json, text/plain, */*",
       },
-      signal: AbortSignal.timeout(15000),
+      signal: AbortSignal.timeout(10000),
     });
     const primCookie = extractCookieHeader(primUpstream.headers);
     if (primCookie) latestPwMarcoCookie = primCookie;
 
-    const primData: any = await primUpstream.json();
+    const primData: any = await primUpstream.json().catch(() => null);
     if (primData && typeof primData === "object" && primData.n && primData.i && primData.d) {
       const decrypted = decryptPwMarcoV2Node(primData);
       if (decrypted?.src) {
@@ -820,9 +990,10 @@ proxyRouter.get("/pwmarco-video-url", async (req, res) => {
         return;
       }
     }
-  } catch (err) {
+  } catch {
     // fallback to legacy /api/get-video-url
   }
+
   const params = new URLSearchParams({
     batchId: batchId || "",
     childId: childId || "",
@@ -841,116 +1012,129 @@ proxyRouter.get("/pwmarco-video-url", async (req, res) => {
         "Referer": `${base}/`,
         "Accept": "application/json, text/plain, */*",
       },
-      signal: AbortSignal.timeout(25000),
+      signal: AbortSignal.timeout(10000),
     });
     const cookieStr = extractCookieHeader(upstream.headers);
     if (cookieStr) {
       latestPwMarcoCookie = cookieStr;
     }
-    const data: any = await upstream.json();
-    if (data && typeof data === "object" && !Array.isArray(data)) {
-      let decoded: any = null;
-      if (data.n && data.i && data.d) {
-        try { decoded = decryptPwMarcoV2Node(data); } catch {}
-      } else if (data.v === "1" && typeof data.d === "string") {
-        try { decoded = decodePwMarcoV1Node(data.d); } catch {}
+    const rawText = await upstream.text();
+    let data: any = null;
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      data = null;
+    }
+    if (!upstream.ok || !data || typeof data !== "object" || Array.isArray(data)) {
+      res.status(404).json({ success: false, error: "Stream unavailable from provider" });
+      return;
+    }
+
+    let decoded: any = null;
+    if (data.n && data.i && data.d) {
+      try { decoded = decryptPwMarcoV2Node(data); } catch {}
+    } else if (data.v === "1" && typeof data.d === "string") {
+      try { decoded = decodePwMarcoV1Node(data.d); } catch {}
+    }
+    if (decoded) {
+      const inner = decoded?.data ?? decoded;
+      const rawSrc = inner?.url || decoded?.src || "";
+      if (rawSrc && typeof rawSrc === "string") {
+        const fullSrc = rawSrc.startsWith("http")
+          ? rawSrc
+          : `${base}${rawSrc.startsWith("/") ? "" : "/"}${rawSrc}`;
+        res.status(200).json({
+          success: true,
+          data: {
+            ...(typeof inner === "object" && inner ? inner : {}),
+            url: fullSrc,
+            clearKeys: inner?.clearKeys || decoded?.clearKeys || null,
+            format: inner?.video_container || inner?.format || decoded?.format || "hls",
+            title: inner?.topic || inner?.title || decoded?.title || "Lecture",
+          },
+          ...(cookieStr ? { sessionCookie: cookieStr } : {}),
+        });
+        return;
       }
-      if (decoded) {
-        const inner = decoded?.data ?? decoded;
-        const rawSrc = inner?.url || decoded?.src || "";
-        if (rawSrc && typeof rawSrc === "string") {
-          const fullSrc = rawSrc.startsWith("http")
-            ? rawSrc
-            : `${base}${rawSrc.startsWith("/") ? "" : "/"}${rawSrc}`;
-          res.status(upstream.status).json({
-            success: true,
-            data: {
-              ...(typeof inner === "object" && inner ? inner : {}),
-              url: fullSrc,
-              clearKeys: inner?.clearKeys || decoded?.clearKeys || null,
-              format: inner?.video_container || inner?.format || decoded?.format || "hls",
-              title: inner?.topic || inner?.title || decoded?.title || "Lecture",
-            },
-            ...(cookieStr ? { sessionCookie: cookieStr } : {}),
-          });
-          return;
-        }
-      }
-      if (typeof data?.data?.url === "string" && data.data.url.startsWith("/")) {
-        data.data.url = `${base}${data.data.url}`;
-      }
-      res.status(upstream.status).json({
+    }
+    if (typeof data?.data?.url === "string" && data.data.url.startsWith("/")) {
+      data.data.url = `${base}${data.data.url}`;
+    }
+    if (data?.data?.url) {
+      res.status(200).json({
         ...data,
         ...(cookieStr ? { sessionCookie: cookieStr } : {}),
       });
       return;
     }
-    res.status(upstream.status).json(data);
+    res.status(404).json({ success: false, error: "Stream unavailable" });
   } catch (e: any) {
-    res.status(502).json({ error: e.message });
+    res.status(404).json({ success: false, error: e?.message || "Stream unavailable" });
   }
 });
 
-// ── pwmarco stream URL proxy ───────────────────────────────────────────────────
+// ── pwmarco stream URL proxy (live classes — fast parallel race with guest cookie) ──
 proxyRouter.get("/pwmarco-stream-url", async (req, res) => {
-  const query = new URLSearchParams(req.query as any).toString();
+  const { batchId, parentId, subjectId, childId, videoId, refresh } = req.query as Record<string, string>;
+  const targetBatch = batchId || parentId || "";
+  const targetChild = childId || videoId || "";
   const base = await getPwMarcoUrl();
-  const url = `${base}/api/stream-url?${query}`;
-  try {
-    const upstream = await fetch(url, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Origin": base,
-        "Referer": `${base}/`,
-        "Accept": "application/json, text/plain, */*",
+
+  if (!targetChild) {
+    res.status(400).json({ success: false, error: "Missing childId / videoId" });
+    return;
+  }
+
+  const query = new URLSearchParams(req.query as any).toString();
+  const racers: Promise<any>[] = [
+    resolveFastStreamCandidates({
+      batchId: targetBatch,
+      subjectId: subjectId || "",
+      lectureId: targetChild,
+      scheduleId: targetChild,
+      forceRefresh: refresh === "1" || refresh === "true",
+    }).then((r) => ({
+      success: true,
+      data: {
+        url: r.url,
+        streamUrl: r.url,
+        clearKeys: r.clearKeys,
+        topic: r.title,
       },
-      signal: AbortSignal.timeout(25000),
-    });
-    const cookieStr = extractCookieHeader(upstream.headers);
-    if (cookieStr) {
-      latestPwMarcoCookie = cookieStr;
-    }
-    const data: any = await upstream.json();
-    if (data && typeof data === "object" && !Array.isArray(data)) {
-      let decoded: any = null;
-      if (data.n && data.i && data.d) {
-        try { decoded = decryptPwMarcoV2Node(data); } catch {}
-      } else if (data.v === "1" && typeof data.d === "string") {
-        try { decoded = decodePwMarcoV1Node(data.d); } catch {}
-      }
-      if (decoded) {
-        const inner = decoded?.data ?? decoded;
-        const rawSrc = inner?.url || decoded?.src || "";
-        if (rawSrc && typeof rawSrc === "string") {
-          const fullSrc = rawSrc.startsWith("http")
-            ? rawSrc
-            : `${base}${rawSrc.startsWith("/") ? "" : "/"}${rawSrc}`;
-          res.status(upstream.status).json({
-            success: true,
-            data: {
-              ...(typeof inner === "object" && inner ? inner : {}),
-              url: fullSrc,
-              streamUrl: fullSrc,
-              clearKeys: inner?.clearKeys || decoded?.clearKeys || null,
-              topic: inner?.topic || inner?.title || decoded?.title,
-            },
-            ...(cookieStr ? { sessionCookie: cookieStr } : {}),
-          });
-          return;
-        }
-      }
-      if (typeof data?.data?.url === "string" && data.data.url.startsWith("/")) {
-        data.data.url = `${base}${data.data.url}`;
-      }
-      res.status(upstream.status).json({
-        ...data,
-        ...(cookieStr ? { sessionCookie: cookieStr } : {}),
+      sessionCookie: r.sessionCookie || latestPwMarcoCookie,
+    })),
+    (async () => {
+      const r = await fetchPwMarcoJson(`/api/stream-url?${query}`, {
+        referer: `${base}/watch`,
+        timeoutMs: 8500,
       });
-      return;
-    }
-    res.status(upstream.status).json(data);
+      if (r.cookie) latestPwMarcoCookie = r.cookie;
+      const inner = r.data?.data ?? r.data;
+      const rawSrc = inner?.url || inner?.videoUrl || r.data?.src || "";
+      if (!rawSrc || typeof rawSrc !== "string") throw new Error("stream-url empty");
+      const fullSrc = rawSrc.startsWith("http")
+        ? rawSrc
+        : `${base}${rawSrc.startsWith("/") ? "" : "/"}${rawSrc}`;
+      return {
+        success: true,
+        data: {
+          ...(typeof inner === "object" && inner ? inner : {}),
+          url: fullSrc,
+          streamUrl: fullSrc,
+          clearKeys: inner?.clearKeys || r.data?.clearKeys || null,
+          topic: inner?.topic || inner?.title || r.data?.title,
+        },
+        sessionCookie: r.cookie || latestPwMarcoCookie,
+      };
+    })(),
+  ];
+
+  try {
+    const winner = await Promise.any(racers);
+    res.setHeader("Cache-Control", "no-store");
+    res.status(200).json(winner);
   } catch (e: any) {
-    res.status(502).json({ error: e.message });
+    res.status(404).json({ success: false, error: e?.message || "Live stream unavailable" });
   }
 });
 
@@ -976,6 +1160,7 @@ proxyRouter.get("/vidcloud-stream", async (req, res) => {
         "Accept-Language": "en-IN,en;q=0.9",
         "Referer": "https://www.pw.live/",
       },
+      signal: AbortSignal.timeout(10000),
     });
 
     const html = await upstream.text();
@@ -1009,8 +1194,9 @@ proxyRouter.get("/vidcloud-stream", async (req, res) => {
       pageLength: html.length,
     });
   } catch (err) {
-    req.log.error({ err }, "vidcloud-stream fetch failed");
-    res.status(502).json({ error: "Failed to fetch vidcloud page", playUrl: vidcloudUrl });
+    req.log.warn({ err }, "vidcloud-stream fetch failed");
+    applySiteCors(req, res);
+    res.json({ urls: [], playUrl: vidcloudUrl, pageLength: 0 });
   }
 });
 
@@ -1253,8 +1439,8 @@ proxyRouter.get("/resolve-stream", async (req, res) => {
       });
     }
   } catch (err) {
-    req.log.error({ err }, "resolve-stream failed");
-    res.status(500).json({ success: false, error: "Stream resolver failed" });
+    req.log.warn({ err }, "resolve-stream failed");
+    res.status(404).json({ success: false, error: "Stream resolver unavailable" });
   }
 });
 
@@ -1301,16 +1487,21 @@ proxyRouter.get("/akp-video-url", async (req, res) => {
     try {
       data = JSON.parse(rawText);
     } catch {
-      data = { success: false, error: rawText.slice(0, 200) || `HTTP ${resp.status}` };
+      data = null;
     }
     applySiteCors(req, res);
-    if (resp.ok) {
-      res.setHeader("Cache-Control", "public, max-age=300");
+    if (!resp.ok || !data) {
+      res.status(resp.status >= 500 || !resp.status ? 404 : resp.status).json({
+        success: false,
+        error: data?.message || data?.error || `Provider unavailable (HTTP ${resp.status})`,
+      });
+      return;
     }
-    res.status(resp.status).json(data);
+    res.setHeader("Cache-Control", "public, max-age=300");
+    res.status(200).json(data);
   } catch (err) {
-    req.log.error({ err }, "akp-video-url proxy fetch failed");
-    res.status(502).json({ error: "Upstream fetch failed" });
+    req.log.warn({ err }, "akp-video-url proxy fetch failed");
+    res.status(404).json({ success: false, error: "Provider unavailable" });
   }
 });
 
@@ -1389,19 +1580,23 @@ proxyRouter.get("/pw-schedule-assets", async (req, res) => {
     "Accept": "application/json, text/plain, */*",
   };
   try {
-    const [slidesResponse, detailsResponse] = await Promise.all([
+    const [slidesRes, detailsRes] = await Promise.allSettled([
       fetch(`${base}/slides`, { headers: pwHeaders, signal: AbortSignal.timeout(12000) }),
       fetch(`${base}/schedule-details`, { headers: pwHeaders, signal: AbortSignal.timeout(12000) }),
     ]);
-    if (!slidesResponse.ok && !detailsResponse.ok) {
-      const upstreamStatus = detailsResponse.status >= 400 && detailsResponse.status < 500 ? detailsResponse.status : 502;
+    const slidesResponse = slidesRes.status === "fulfilled" ? slidesRes.value : null;
+    const detailsResponse = detailsRes.status === "fulfilled" ? detailsRes.value : null;
+
+    if (!slidesResponse?.ok && !detailsResponse?.ok) {
+      const st = detailsResponse?.status ?? slidesResponse?.status ?? 404;
+      const upstreamStatus = st >= 400 && st < 500 ? st : 404;
       res.status(upstreamStatus).json({ success: false, error: "Lecture resources are unavailable" });
       return;
     }
 
     const [slidesJson, detailsJson] = await Promise.all([
-      slidesResponse.ok ? (slidesResponse.json().catch(() => null) as Promise<any>) : Promise.resolve(null),
-      detailsResponse.ok ? (detailsResponse.json().catch(() => null) as Promise<any>) : Promise.resolve(null),
+      slidesResponse?.ok ? (slidesResponse.json().catch(() => null) as Promise<any>) : Promise.resolve(null),
+      detailsResponse?.ok ? (detailsResponse.json().catch(() => null) as Promise<any>) : Promise.resolve(null),
     ]);
     const slideSource = slidesJson?.data?.slides ?? slidesJson?.slides ?? [];
     const slides = (Array.isArray(slideSource) ? slideSource : [])
@@ -1422,8 +1617,8 @@ proxyRouter.get("/pw-schedule-assets", async (req, res) => {
       },
     });
   } catch (err) {
-    req.log.error({ err }, "PW schedule assets proxy failed");
-    res.status(502).json({ success: false, error: "Failed to load lecture resources" });
+    req.log.warn({ err }, "PW schedule assets proxy failed");
+    res.status(404).json({ success: false, error: "Failed to load lecture resources" });
   }
 });
 
@@ -1514,15 +1709,28 @@ proxyRouter.get("/pw-video/:videoId", async (req, res) => {
         "Origin": "https://www.pw.live",
         "Accept": "application/json, text/plain, */*",
       },
+      signal: AbortSignal.timeout(10000),
     });
 
-    const data = await upstream.json();
+    const rawText = await upstream.text();
+    let data: any = null;
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      data = null;
+    }
     applySiteCors(req, res);
-    res.setHeader("Cache-Control", "public, max-age=300");
+    if (!data || upstream.status >= 500) {
+      res.status(404).json({ success: false, error: "Video details unavailable" });
+      return;
+    }
+    if (upstream.ok) {
+      res.setHeader("Cache-Control", "public, max-age=300");
+    }
     res.status(upstream.status).json(data);
   } catch (err) {
-    req.log.error({ err }, "pw-video proxy fetch failed");
-    res.status(502).json({ error: "Upstream fetch failed" });
+    req.log.warn({ err }, "pw-video proxy fetch failed");
+    res.status(404).json({ success: false, error: "Video details unavailable" });
   }
 });
 
@@ -1574,8 +1782,8 @@ proxyRouter.get(["/GetPdf", "/get-pdf", "/getPdf"], async (req, res) => {
       data: resolved,
     });
   } catch (err: any) {
-    req.log.error({ err }, "GetPdf resolution error");
-    res.status(500).json({ error: "Failed to resolve PDF key", details: err?.message });
+    req.log.warn({ err }, "GetPdf resolution error");
+    res.status(404).json({ error: "Failed to resolve PDF key", details: err?.message });
   }
 });
 
@@ -1606,12 +1814,16 @@ proxyRouter.get(["/pdf", "/proxy-pdf"], async (req, res) => {
   }
 
   try {
+    const isMarcoPdf = parsed.hostname.includes("pwmarco");
+    const pdfCookie = isMarcoPdf ? await getPwMarcoGuestCookie() : "";
     const upstream = await fetch(fullUrl, {
       headers: {
-        "User-Agent": "Mozilla/5.0 (compatible; PWX/1.0)",
-        "Referer": "https://www.pw.live/",
-        "Origin": "https://www.pw.live",
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        "Referer": isMarcoPdf ? `${parsed.origin}/study` : "https://www.pw.live/",
+        "Origin": isMarcoPdf ? parsed.origin : "https://www.pw.live",
+        ...(pdfCookie ? { Cookie: pdfCookie } : {}),
       },
+      signal: AbortSignal.timeout(15000),
     });
 
     const safeFilename = (filename || "Document.pdf").replace(/[^a-zA-Z0-9_.\- ]/g, "_");
@@ -1690,7 +1902,9 @@ proxyRouter.get("/proxy", async (req, res) => {
   const isPwMarcoTarget =
     (pwMarcoHost && parsed.hostname === pwMarcoHost) ||
     parsed.hostname.includes("pwmarco") ||
-    parsed.pathname.includes("/recorded-stream/");
+    parsed.pathname.includes("/recorded-stream/") ||
+    parsed.pathname.includes("/api/ls/") ||
+    parsed.pathname.includes("/api/media/");
 
   applySiteCors(req, res);
   res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
@@ -1698,7 +1912,14 @@ proxyRouter.get("/proxy", async (req, res) => {
   res.setHeader("Access-Control-Expose-Headers", "Content-Length, Content-Range, Accept-Ranges");
 
   try {
-    const effectiveCookie = cookieOverride || latestPwMarcoCookie;
+    let effectiveCookie = cookieOverride || latestPwMarcoCookie;
+    if (isPwMarcoTarget && !effectiveCookie) {
+      effectiveCookie = await getPwMarcoGuestCookie();
+      if (effectiveCookie) latestPwMarcoCookie = effectiveCookie;
+    }
+    const isSignedCf =
+      rawUrl.includes("cloudfront.net") &&
+      (rawUrl.includes("Signature=") || rawUrl.includes("Policy="));
     const variants: Record<string, string>[] = isPwMarcoTarget
       ? [
         {
@@ -1709,23 +1930,51 @@ proxyRouter.get("/proxy", async (req, res) => {
           ...(effectiveCookie ? { "Cookie": effectiveCookie } : {}),
         },
       ]
-      : rawUrl.includes("cloudfront.net")
-        ? [CDN_HEADER_VARIANTS[2], CDN_HEADER_VARIANTS[0], CDN_HEADER_VARIANTS[1], CDN_HEADER_VARIANTS[3]]
-        : CDN_HEADER_VARIANTS;
+      : isSignedCf
+        ? [CDN_HEADER_VARIANTS[2], CDN_HEADER_VARIANTS[3]]
+        : rawUrl.includes("cloudfront.net")
+          ? [CDN_HEADER_VARIANTS[2], CDN_HEADER_VARIANTS[0], CDN_HEADER_VARIANTS[1], CDN_HEADER_VARIANTS[3]]
+          : CDN_HEADER_VARIANTS;
 
-    let upstream: Response | null = null;
-    for (const baseHeaders of variants) {
+    const fetchWithVariant = async (baseHeaders: Record<string, string>) => {
       const headers: Record<string, string> = { ...baseHeaders };
       if (req.headers.range) {
         headers["Range"] = req.headers.range;
       }
-      upstream = await fetch(rawUrl, { headers });
-      if (upstream.status !== 403) break;
+      return fetch(rawUrl, { headers, signal: AbortSignal.timeout(8500) });
+    };
+
+    let upstream: Response | null = null;
+    for (const baseHeaders of variants) {
+      for (let attemptIdx = 0; attemptIdx < 2; attemptIdx++) {
+        try {
+          let resp = await fetchWithVariant(baseHeaders);
+          if (isPwMarcoTarget && (resp.status === 401 || resp.status === 403)) {
+            const freshCookie = await getPwMarcoGuestCookie(true);
+            if (freshCookie && freshCookie !== effectiveCookie) {
+              effectiveCookie = freshCookie;
+              latestPwMarcoCookie = freshCookie;
+              resp = await fetchWithVariant({ ...baseHeaders, Cookie: freshCookie });
+            }
+          }
+          upstream = resp;
+          if (resp.status >= 500 && attemptIdx === 0) {
+            await new Promise((r) => setTimeout(r, 150));
+            continue;
+          }
+          break;
+        } catch {
+          if (attemptIdx === 0) {
+            await new Promise((r) => setTimeout(r, 150));
+          }
+        }
+      }
+      if (upstream && upstream.status !== 403 && upstream.status < 500) break;
     }
     if (!upstream) {
       const headers: Record<string, string> = {};
       if (req.headers.range) headers["Range"] = req.headers.range;
-      upstream = await fetch(rawUrl, { headers });
+      upstream = await fetch(rawUrl, { headers, signal: AbortSignal.timeout(8500) });
     }
 
     const upstreamCookie = extractCookieHeader(upstream.headers);
@@ -1748,6 +1997,7 @@ proxyRouter.get("/proxy", async (req, res) => {
       const mpdText = await upstream.text();
       res.status(upstream.status);
       res.setHeader("Content-Type", "application/dash+xml");
+      res.setHeader("Cache-Control", "no-store");
       const rawNoQuery = rawUrl.split("?")[0];
       const basePath = rawNoQuery.substring(0, rawNoQuery.lastIndexOf("/") + 1);
       res.end(injectBaseUrl(mpdText, basePath));
@@ -1758,7 +2008,7 @@ proxyRouter.get("/proxy", async (req, res) => {
       const m3u8Text = await upstream.text();
       res.status(upstream.status);
       res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
-      res.setHeader("Cache-Control", "no-cache");
+      res.setHeader("Cache-Control", "no-store");
       res.end(rewriteM3u8Manifest(m3u8Text, parsed.href, effectiveCookie));
       return;
     }
@@ -1816,7 +2066,7 @@ proxyRouter.get("/dash-seg/:sig/{*path}", async (req, res) => {
   // Stream segments directly — avoids buffering entire segment on server before sending
   for (const headers of CDN_HEADER_VARIANTS) {
     try {
-      const upstream = await fetch(cdnUrl, { headers });
+      const upstream = await fetch(cdnUrl, { headers, signal: AbortSignal.timeout(12000) });
       if (upstream.status === 403) continue;
 
       applySiteCors(req, res);
@@ -1866,15 +2116,26 @@ proxyRouter.get("/rarestudy-pdf", async (req, res) => {
         "Origin": "https://rarestudy.in",
         "Accept": "application/json, text/plain, */*",
       },
+      signal: AbortSignal.timeout(10000),
     });
 
-    const data = await upstream.json();
+    const rawText = await upstream.text();
+    let data: any = null;
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      data = null;
+    }
     applySiteCors(req, res);
+    if (!data || upstream.status >= 500) {
+      res.status(404).json({ success: false, error: "PDF source unavailable" });
+      return;
+    }
     res.setHeader("Cache-Control", "public, max-age=1800");
     res.status(upstream.status).json(data);
   } catch (err) {
-    req.log.error({ err }, "rarestudy-pdf fetch failed");
-    res.status(502).json({ error: "Upstream fetch failed" });
+    req.log.warn({ err }, "rarestudy-pdf fetch failed");
+    res.status(404).json({ success: false, error: "PDF source unavailable" });
   }
 });
 
@@ -1883,7 +2144,7 @@ const DRIVE_API_KEY = process.env.DRIVE_API_KEY ?? "";
 
 proxyRouter.get("/drive/files", async (req, res) => {
   if (!DRIVE_API_KEY) {
-    res.status(503).json({ error: "Drive API not configured" });
+    res.status(404).json({ error: "Drive API not configured", files: [] });
     return;
   }
 
@@ -1904,15 +2165,26 @@ proxyRouter.get("/drive/files", async (req, res) => {
         "Origin": "https://materialforjee.onrender.com",
         "User-Agent": "Mozilla/5.0 (compatible; PWX/1.0)",
       },
+      signal: AbortSignal.timeout(10000),
     });
 
-    const data = await upstream.json();
+    const rawText = await upstream.text();
+    let data: any = null;
+    try {
+      data = JSON.parse(rawText);
+    } catch {
+      data = null;
+    }
     applySiteCors(req, res);
+    if (!data || upstream.status >= 500) {
+      res.status(404).json({ error: "Drive API unavailable", files: [] });
+      return;
+    }
     res.setHeader("Cache-Control", "public, max-age=300");
     res.status(upstream.status).json(data);
   } catch (err) {
-    req.log.error({ err }, "drive proxy fetch failed");
-    res.status(502).json({ error: "Drive API fetch failed" });
+    req.log.warn({ err }, "drive proxy fetch failed");
+    res.status(404).json({ error: "Drive API fetch failed", files: [] });
   }
 });
 
@@ -1960,6 +2232,7 @@ proxyRouter.get("/streama-proxy", async (req, res) => {
         "Referer": "http://localhost:5000/",
         "Accept": "*/*",
       },
+      signal: AbortSignal.timeout(12000),
     });
 
     const contentType = upstream.headers.get("content-type") || "application/octet-stream";
@@ -2014,7 +2287,10 @@ proxyRouter.get("/streama-proxy", async (req, res) => {
 
 
 // ── Batches catalog proxy (cached in-memory for 30 min, zero browser CORS/timeout issues) ──
-const BATCHES_SOURCE_URL = "https://rarestudy.github.io/rarestudy/batches.json?v=1780587098748";
+const BATCHES_SOURCE_URLS = [
+  "https://rarestudy.github.io/rarestudy/batches.json?v=1780587098748",
+  "https://semfy-gros.github.io/batches/batcha.json",
+];
 let cachedBatchesBody: Buffer | null = null;
 let cachedBatchesAt = 0;
 const BATCHES_CACHE_TTL_MS = 30 * 60 * 1000;
@@ -2029,20 +2305,28 @@ async function fetchBatchesCatalog(): Promise<Buffer> {
 
   inflightBatchesFetch = (async () => {
     try {
-      const upstream = await fetch(BATCHES_SOURCE_URL, {
-        headers: {
-          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-          "Accept": "application/json",
-        },
-        signal: AbortSignal.timeout(30000),
-      });
-      if (!upstream.ok) {
-        throw new Error(`Batches upstream HTTP ${upstream.status}`);
+      let lastErr: unknown = null;
+      for (const sourceUrl of BATCHES_SOURCE_URLS) {
+        try {
+          const upstream = await fetch(sourceUrl, {
+            headers: {
+              "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+              "Accept": "application/json",
+            },
+            signal: AbortSignal.timeout(20000),
+          });
+          if (!upstream.ok) {
+            throw new Error(`Batches upstream HTTP ${upstream.status}`);
+          }
+          const buf = Buffer.from(await upstream.arrayBuffer());
+          cachedBatchesBody = buf;
+          cachedBatchesAt = Date.now();
+          return buf;
+        } catch (err) {
+          lastErr = err;
+        }
       }
-      const buf = Buffer.from(await upstream.arrayBuffer());
-      cachedBatchesBody = buf;
-      cachedBatchesAt = Date.now();
-      return buf;
+      throw lastErr || new Error("All batches upstream sources failed");
     } catch (err) {
       if (cachedBatchesBody) return cachedBatchesBody;
       throw err;
@@ -2066,7 +2350,23 @@ proxyRouter.get("/batches", async (req, res) => {
   }
 });
 
-// ── PW API proxy (forwards /api/pw-proxy/* to configured PW_API with allowed Origin) ──
+// ── PW API proxy (forwards /api/pw-proxy/* with 401/403/5xx auto-recovery via pwMarco) ──
+const DEFAULT_PW_PROXY_BASE = "https://pwsecure.gourav23032009.workers.dev/api/pw";
+let pwSecureAuthDeadUntil = 0;
+
+function isPwSecureAuthRoute(cleanPath: string): boolean {
+  return (
+    cleanPath.includes("/topics") ||
+    cleanPath.includes("/contents") ||
+    cleanPath.includes("/todays-schedule") ||
+    cleanPath.includes("/schedule-details") ||
+    cleanPath.includes("/slides") ||
+    cleanPath.startsWith("v3/test-service/") ||
+    cleanPath.startsWith("v1/test-service/") ||
+    /^v\d+\/videos\/[^/]+$/i.test(cleanPath)
+  );
+}
+
 proxyRouter.options("/pw-proxy/{*path}", (req, res) => {
   applySiteCors(req, res);
   res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
@@ -2076,13 +2376,13 @@ proxyRouter.options("/pw-proxy/{*path}", (req, res) => {
 
 proxyRouter.all("/pw-proxy/{*path}", async (req, res) => {
   try {
-    const base = (await getPwApiUrl()).replace(/\/+$/, "");
+    const configuredBase = (await getPwApiUrl()).replace(/\/+$/, "");
     const rawPath = Array.isArray(req.params.path)
       ? req.params.path.join("/")
       : (req.params.path ?? "");
     const qsIndex = req.originalUrl.indexOf("?");
     const qs = qsIndex !== -1 ? req.originalUrl.slice(qsIndex) : "";
-    const targetUrl = `${base}/${rawPath.replace(/^\/+/, "")}${qs}`;
+    const cleanPath = rawPath.replace(/^\/+/, "");
 
     const headers: Record<string, string> = {
       "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -2095,16 +2395,113 @@ proxyRouter.all("/pw-proxy/{*path}", async (req, res) => {
       headers["Content-Type"] = contentTypeHeader;
     }
 
-    const init: RequestInit = {
-      method: req.method,
-      headers,
-      signal: AbortSignal.timeout(25000),
+    const methodUpper = req.method.toUpperCase();
+    const hasBody =
+      !["GET", "HEAD", "OPTIONS"].includes(methodUpper) &&
+      req.body !== undefined &&
+      (typeof req.body === "string" ? req.body.length > 0 : Object.keys(req.body || {}).length > 0);
+
+    const buildInit = (): RequestInit => {
+      const init: RequestInit = {
+        method: req.method,
+        headers,
+        signal: AbortSignal.timeout(15000),
+      };
+      if (hasBody) {
+        init.body = typeof req.body === "string" ? req.body : JSON.stringify(req.body);
+      }
+      return init;
     };
-    if (!["GET", "HEAD", "OPTIONS"].includes(req.method.toUpperCase()) && req.body !== undefined) {
-      init.body = typeof req.body === "string" ? req.body : JSON.stringify(req.body);
+
+    const candidateBases = [configuredBase];
+    if (configuredBase !== DEFAULT_PW_PROXY_BASE) {
+      candidateBases.push(DEFAULT_PW_PROXY_BASE);
     }
 
-    const upstream = await fetch(targetUrl, init);
+    let upstream: Response | null = null;
+    let lastError: unknown = null;
+
+    const queryCandidateBases = async (): Promise<Response | null> => {
+      let found: Response | null = null;
+      for (const base of candidateBases) {
+        const targetUrl = `${base}/${cleanPath}${qs}`;
+        const maxAttempts = methodUpper === "GET" || methodUpper === "HEAD" ? 2 : 1;
+        for (let attempt = 0; attempt < maxAttempts; attempt++) {
+          try {
+            const resp = await fetch(targetUrl, buildInit());
+            found = resp;
+            if (resp.status < 500) break;
+          } catch (err) {
+            lastError = err;
+          }
+        }
+        if (found && found.status < 500) break;
+      }
+      return found;
+    };
+
+    const isAuthRoute = methodUpper === "GET" && isPwSecureAuthRoute(cleanPath);
+    const shouldSkipDeadPwSecure = isAuthRoute && Date.now() < pwSecureAuthDeadUntil;
+
+    if (!shouldSkipDeadPwSecure) {
+      upstream = await queryCandidateBases();
+    }
+
+    // Check configured Own PW Tokens + pwMarco fallback if upstream 401/403/5xx/skipped
+    if (!upstream || upstream.status === 401 || upstream.status === 403 || upstream.status >= 500) {
+      if (upstream && (upstream.status === 401 || upstream.status === 403) && isAuthRoute) {
+        pwSecureAuthDeadUntil = Date.now() + 5 * 60_000;
+      }
+
+      if (methodUpper === "GET") {
+        // 1) Try configured own PW tokens directly if batchId is known
+        const batchMatch = cleanPath.match(/batches\/([^/]+)/i);
+        const sp = new URLSearchParams(qs.startsWith("?") ? qs.slice(1) : qs);
+        const batchHint = batchMatch?.[1] || sp.get("batchId") || "";
+        if (batchHint) {
+          try {
+            const tokens = await getActivePwTokensForBatch(batchHint);
+            for (const token of tokens.slice(0, 2)) {
+              const ownResp = await fetch(`https://api.penpencil.co/${cleanPath}${qs}`, {
+                headers: buildPwHeaders(token),
+                signal: AbortSignal.timeout(7000),
+              });
+              if (ownResp.ok) {
+                const ct = ownResp.headers.get("content-type") || "application/json; charset=utf-8";
+                applySiteCors(req, res);
+                res.setHeader("Content-Type", ct);
+                res.status(ownResp.status);
+                res.end(Buffer.from(await ownResp.arrayBuffer()));
+                return;
+              }
+            }
+          } catch {
+            // fall through to pwMarco
+          }
+        }
+
+        // 2) Transparent fallback via web.pwmarco.xyz guest session + decoder
+        const fallback = await fetchPwMarcoProxyFallback(cleanPath, qs);
+        if (fallback) {
+          applySiteCors(req, res);
+          res.setHeader("Content-Type", "application/json; charset=utf-8");
+          res.setHeader("Cache-Control", "public, max-age=30");
+          res.status(fallback.status).json(fallback.body);
+          return;
+        }
+      }
+
+      // If we skipped candidateBases due to cached 401/403 and fallback didn't cover this path,
+      // query candidateBases so we return the real upstream response instead of throwing 502.
+      if (!upstream && shouldSkipDeadPwSecure) {
+        upstream = await queryCandidateBases();
+      }
+    }
+
+    if (!upstream) {
+      throw lastError || new Error(`PW upstream unavailable for ${cleanPath}`);
+    }
+
     const ct = upstream.headers.get("content-type") || "application/json; charset=utf-8";
     applySiteCors(req, res);
     res.setHeader("Content-Type", ct);
@@ -2115,6 +2512,534 @@ proxyRouter.all("/pw-proxy/{*path}", async (req, res) => {
     req.log.error({ err }, "pw-proxy fetch failed");
     if (!res.headersSent) {
       res.status(502).json({ success: false, error: "PW upstream unavailable" });
+    }
+  }
+});
+
+// ── Native Test & DPP Quiz Start / Submit Resolver ───────────────────────────
+interface TestBackend {
+  kind: "own-token" | "pw-proxy";
+  baseUrl: string;
+  headers: () => Record<string, string>;
+  label: string;
+}
+
+interface TestAnswerEntry {
+  solutions: string[];
+  solutionText?: string | null;
+  solutionTextMax?: string | null;
+  solutionDescription?: any[] | null;
+}
+
+interface CachedTestPaper {
+  data: any;
+  mappingId?: string;
+  backendLabel: string;
+  expiresAt: number;
+}
+
+const TEST_PAPER_CACHE = new Map<string, CachedTestPaper>();
+const TEST_ANSWER_CACHE = new Map<string, { answers: Record<string, TestAnswerEntry>; expiresAt: number }>();
+const TEST_PAPER_TTL_MS = 30 * 60 * 1000;
+const TEST_ANSWER_TTL_MS = 6 * 60 * 60 * 1000;
+
+async function getTestBackends(batchId: string): Promise<TestBackend[]> {
+  const backends: TestBackend[] = [];
+
+  try {
+    const tokens = await getActivePwTokensForBatch(batchId);
+    tokens.forEach((token, idx) => {
+      backends.push({
+        kind: "own-token",
+        baseUrl: "https://api.penpencil.co",
+        headers: () => buildPwHeaders(token),
+        label: `own-token-${idx}`,
+      });
+    });
+  } catch {
+    // ignore token lookup errors
+  }
+
+  const configuredBase = (await getPwApiUrl()).replace(/\/+$/, "");
+  const pwProxyHeaders = () => ({
+    "User-Agent":
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+    Origin: "https://pwx.pages.dev",
+    Referer: "https://pwx.pages.dev/",
+    Accept: "application/json, text/plain, */*",
+  });
+
+  backends.push({
+    kind: "pw-proxy",
+    baseUrl: configuredBase,
+    headers: pwProxyHeaders,
+    label: "configured-pw-api",
+  });
+
+  if (configuredBase !== DEFAULT_PW_PROXY_BASE) {
+    backends.push({
+      kind: "pw-proxy",
+      baseUrl: DEFAULT_PW_PROXY_BASE,
+      headers: pwProxyHeaders,
+      label: "default-pw-proxy",
+    });
+  }
+
+  return backends;
+}
+
+function extractAnswersFromSections(sections: any[]): Record<string, TestAnswerEntry> {
+  const out: Record<string, TestAnswerEntry> = {};
+  if (!Array.isArray(sections)) return out;
+  for (const sec of sections) {
+    const qs = Array.isArray(sec?.questions) ? sec.questions : [];
+    for (const q of qs) {
+      if (!q?._id) continue;
+      const hasSolutions = Array.isArray(q.solutions) && q.solutions.length > 0;
+      const hasSolText =
+        q.solutionText !== undefined && q.solutionText !== null && String(q.solutionText).trim() !== "";
+      const hasSolDesc = Array.isArray(q.solutionDescription) && q.solutionDescription.length > 0;
+      if (hasSolutions || hasSolText || hasSolDesc) {
+        out[q._id] = {
+          solutions: Array.isArray(q.solutions) ? q.solutions : [],
+          solutionText: q.solutionText ?? null,
+          solutionTextMax: q.solutionTextMax ?? null,
+          solutionDescription: Array.isArray(q.solutionDescription) ? q.solutionDescription : null,
+        };
+      }
+    }
+  }
+  return out;
+}
+
+function extractAnswersFromPreview(previewData: any): Record<string, TestAnswerEntry> {
+  const out: Record<string, TestAnswerEntry> = {};
+  const items = Array.isArray(previewData?.questions) ? previewData.questions : [];
+  for (const item of items) {
+    const q = item?.question ?? item;
+    if (!q?._id) continue;
+    out[q._id] = {
+      solutions: Array.isArray(q.solutions) ? q.solutions : [],
+      solutionText: q.solutionText ?? null,
+      solutionTextMax: q.solutionTextMax ?? null,
+      solutionDescription: Array.isArray(q.solutionDescription) ? q.solutionDescription : null,
+    };
+  }
+  return out;
+}
+
+function normalizePreviewToStartData(previewData: any): any | null {
+  const rawQuestions = Array.isArray(previewData?.questions) ? previewData.questions : [];
+  if (rawQuestions.length === 0) return null;
+
+  const sectionMeta = Array.isArray(previewData?.sections) ? previewData.sections : [];
+  const sectionMap = new Map<string, { _id: string; name: string; questions: any[] }>();
+
+  for (const s of sectionMeta) {
+    const secObj = s?.sectionId ?? s;
+    const sid = secObj?._id || s?._id || "default";
+    const sname = secObj?.name || s?.name || "Questions";
+    if (!sectionMap.has(sid)) {
+      sectionMap.set(sid, { _id: sid, name: sname, questions: [] });
+    }
+  }
+
+  for (const item of rawQuestions) {
+    const q = item?.question ?? item;
+    if (!q?._id) continue;
+    const sid = q.sectionId || "default";
+    if (!sectionMap.has(sid)) {
+      sectionMap.set(sid, { _id: sid, name: "Questions", questions: [] });
+    }
+    sectionMap.get(sid)!.questions.push(q);
+  }
+
+  const sections = Array.from(sectionMap.values()).filter((s) => s.questions.length > 0);
+  if (sections.length === 0) return null;
+
+  return {
+    test: previewData.test || {},
+    sections,
+    comprehensionData: previewData.comprehensionData || null,
+    languageCodes: previewData.languageCodes || [],
+    testStudentMapping: previewData.testStudentMapping || null,
+  };
+}
+
+async function fetchJsonSafe(
+  url: string,
+  headers: Record<string, string>,
+  init?: RequestInit,
+  timeoutMs = 15000,
+): Promise<{ status: number; json: any }> {
+  const resp = await fetch(url, {
+    ...init,
+    headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  const text = await resp.text();
+  let json: any = null;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    json = null;
+  }
+  return { status: resp.status, json };
+}
+
+async function fetchAnswerKeyViaMyResult(
+  backend: TestBackend,
+  testId: string,
+  batchId: string,
+): Promise<{ answers: Record<string, TestAnswerEntry>; previewData?: any } | null> {
+  try {
+    const mrQs = new URLSearchParams({ batchId });
+    const mr = await fetchJsonSafe(
+      `${backend.baseUrl}/v3/test-service/tests/${encodeURIComponent(testId)}/my-result?${mrQs.toString()}`,
+      backend.headers(),
+      undefined,
+      8000,
+    );
+    if (mr.status !== 200 || !mr.json?.success) return null;
+    const mappingId =
+      mr.json?.data?.testStudentMapping?._id ||
+      mr.json?.data?.attemptFilter?.[0]?.testStudentMappingId;
+    if (!mappingId) return null;
+
+    const pv = await fetchJsonSafe(
+      `${backend.baseUrl}/v3/test-service/tests/mapping/${encodeURIComponent(mappingId)}/preview-test`,
+      backend.headers(),
+      undefined,
+      12000,
+    );
+    if (pv.status !== 200 || !pv.json?.success || !pv.json?.data) return null;
+    const answers = extractAnswersFromPreview(pv.json.data);
+    return { answers, previewData: pv.json.data };
+  } catch {
+    return null;
+  }
+}
+
+proxyRouter.all("/test-start", async (req, res) => {
+  try {
+    const input = {
+      ...(req.query as Record<string, string>),
+      ...(req.body && typeof req.body === "object" ? req.body : {}),
+    } as Record<string, string>;
+
+    const batchId = String(input.batchId || "").trim();
+    const testId = String(input.testId || "").trim();
+    const scheduleId = String(input.scheduleId || "").trim();
+    const requestedSource = String(input.testSource || "").trim();
+    const requestedType = String(input.type || "").trim();
+    const forceRefresh = input.forceRefresh === "1" || input.forceRefresh === "true";
+
+    if (!batchId || !testId) {
+      res.status(400).json({ success: false, error: "batchId and testId are required" });
+      return;
+    }
+
+    const cacheKey = `${batchId}:${testId}:${scheduleId}`;
+    const now = Date.now();
+    if (!forceRefresh) {
+      const cachedPaper = TEST_PAPER_CACHE.get(cacheKey);
+      if (cachedPaper && cachedPaper.expiresAt > now) {
+        const cachedAns = TEST_ANSWER_CACHE.get(testId);
+        applySiteCors(req, res);
+        res.setHeader("Cache-Control", "no-store");
+        res.json({
+          success: true,
+          cached: true,
+          hasAnswerKey: Boolean(cachedAns && cachedAns.expiresAt > now && Object.keys(cachedAns.answers).length > 0),
+          data: cachedPaper.data,
+        });
+        return;
+      }
+    }
+
+    const backends = await getTestBackends(batchId);
+    const sourceCandidates = scheduleId
+      ? ["BATCH_QUIZ", "BATCH_TEST_SERIES"]
+      : Array.from(new Set([requestedSource || "BATCH_TEST_SERIES", "TEST_SERIES"]));
+    const typeCandidates = Array.from(
+      new Set([requestedType || "Start", "Start", "Resume", "Reattempt"]),
+    );
+
+    let lastErrorMessage = "Unable to start this test";
+    let notPurchased = false;
+
+    for (const backend of backends) {
+      for (const testSource of sourceCandidates) {
+        let stopThisSource = false;
+        for (const attemptType of typeCandidates) {
+          if (stopThisSource) break;
+
+          const qs = new URLSearchParams({
+            batchId,
+            testSource,
+            type: attemptType,
+          });
+          if (scheduleId) {
+            qs.set("exerciseId", testId);
+            qs.set("batchScheduleId", scheduleId);
+          }
+
+          try {
+            const url = `${backend.baseUrl}/v3/test-service/tests/${encodeURIComponent(testId)}/start-test?${qs.toString()}`;
+            const { status, json } = await fetchJsonSafe(url, backend.headers(), undefined, 16000);
+
+            if (status === 200 && json?.success && Array.isArray(json?.data?.sections)) {
+              const startData = json.data;
+              const mappingId = startData?.testStudentMapping?._id || "";
+
+              // Extract inline solutions if PW already included them (e.g. DPP Quizzes)
+              const inlineAnswers = extractAnswersFromSections(startData.sections);
+              if (Object.keys(inlineAnswers).length > 0) {
+                TEST_ANSWER_CACHE.set(testId, {
+                  answers: inlineAnswers,
+                  expiresAt: now + TEST_ANSWER_TTL_MS,
+                });
+              } else {
+                // Opportunistically check if an earlier submitted attempt already has answer keys
+                void fetchAnswerKeyViaMyResult(backend, testId, batchId).then((mr) => {
+                  if (mr && Object.keys(mr.answers).length > 0) {
+                    TEST_ANSWER_CACHE.set(testId, {
+                      answers: mr.answers,
+                      expiresAt: Date.now() + TEST_ANSWER_TTL_MS,
+                    });
+                  }
+                });
+              }
+
+              TEST_PAPER_CACHE.set(cacheKey, {
+                data: startData,
+                mappingId,
+                backendLabel: backend.label,
+                expiresAt: now + TEST_PAPER_TTL_MS,
+              });
+
+              const cachedAns = TEST_ANSWER_CACHE.get(testId);
+              applySiteCors(req, res);
+              res.setHeader("Cache-Control", "no-store");
+              res.json({
+                success: true,
+                hasAnswerKey: Boolean(cachedAns && Object.keys(cachedAns.answers).length > 0),
+                data: startData,
+              });
+              return;
+            }
+
+            const msg = String(
+              json?.error?.message || json?.fieldErrors?.[0] || json?.message || "",
+            );
+            if (msg) lastErrorMessage = msg;
+
+            const lower = msg.toLowerCase();
+            if (lower.includes("not purchased") || status === 401 || status === 403) {
+              if (lower.includes("not purchased")) notPurchased = true;
+              stopThisSource = true;
+            } else if (
+              lower.includes("start state") ||
+              lower.includes("reattempt state") ||
+              lower.includes("resume state")
+            ) {
+              // continue to next attemptType
+            } else if (status >= 500) {
+              stopThisSource = true;
+            }
+          } catch (err: any) {
+            lastErrorMessage = err?.message || lastErrorMessage;
+          }
+        }
+      }
+
+      // Fallback: if start-test failed (e.g. reattempt limit reached), try my-result -> preview-test
+      const mrFallback = await fetchAnswerKeyViaMyResult(backend, testId, batchId);
+      if (mrFallback?.previewData) {
+        const normalized = normalizePreviewToStartData(mrFallback.previewData);
+        if (normalized) {
+          if (Object.keys(mrFallback.answers).length > 0) {
+            TEST_ANSWER_CACHE.set(testId, {
+              answers: mrFallback.answers,
+              expiresAt: now + TEST_ANSWER_TTL_MS,
+            });
+          }
+          TEST_PAPER_CACHE.set(cacheKey, {
+            data: normalized,
+            backendLabel: backend.label,
+            expiresAt: now + TEST_PAPER_TTL_MS,
+          });
+          applySiteCors(req, res);
+          res.setHeader("Cache-Control", "no-store");
+          res.json({
+            success: true,
+            hasAnswerKey: Object.keys(mrFallback.answers).length > 0,
+            data: normalized,
+          });
+          return;
+        }
+      }
+    }
+
+    // Fallback: web.pwmarco.xyz /api/tests/start & /api/tests/start-dpp
+    try {
+      const marcoPaper = await fetchPwMarcoTestPaper({
+        batchId,
+        testId,
+        scheduleId: scheduleId || undefined,
+        mappingId: input.mappingId ? String(input.mappingId) : undefined,
+      });
+      if (marcoPaper) {
+        if (Object.keys(marcoPaper.answers).length > 0) {
+          TEST_ANSWER_CACHE.set(testId, {
+            answers: marcoPaper.answers,
+            expiresAt: now + TEST_ANSWER_TTL_MS,
+          });
+        }
+        TEST_PAPER_CACHE.set(cacheKey, {
+          data: marcoPaper.startData,
+          mappingId: marcoPaper.startData?.testStudentMapping?._id || "",
+          backendLabel: "pwmarco",
+          expiresAt: now + TEST_PAPER_TTL_MS,
+        });
+        applySiteCors(req, res);
+        res.setHeader("Cache-Control", "no-store");
+        res.json({
+          success: true,
+          hasAnswerKey: Object.keys(marcoPaper.answers).length > 0,
+          data: marcoPaper.startData,
+        });
+        return;
+      }
+    } catch {
+      // fall through to unavailable info
+    }
+
+    // Fetch instructions & details so the locked/error screen still displays syllabus & test info
+    let details: any = null;
+    let instructions: any = null;
+    const primaryProxy = backends.find((b) => b.kind === "pw-proxy") || backends[0];
+    if (primaryProxy) {
+      const [detRes, insRes] = await Promise.allSettled([
+        fetchJsonSafe(
+          `${primaryProxy.baseUrl}/v3/test-service/tests/${encodeURIComponent(testId)}/details?batchId=${encodeURIComponent(batchId)}`,
+          primaryProxy.headers(),
+          undefined,
+          6000,
+        ),
+        fetchJsonSafe(
+          `${primaryProxy.baseUrl}/v3/test-service/tests/${encodeURIComponent(testId)}/instructions?batchId=${encodeURIComponent(batchId)}`,
+          primaryProxy.headers(),
+          undefined,
+          6000,
+        ),
+      ]);
+      if (detRes.status === "fulfilled" && detRes.value.status === 200) {
+        details = detRes.value.json?.data || null;
+      }
+      if (insRes.status === "fulfilled" && insRes.value.status === 200) {
+        instructions = insRes.value.json?.data || null;
+      }
+    }
+
+    applySiteCors(req, res);
+    res.status(notPurchased ? 403 : 400).json({
+      success: false,
+      code: notPurchased ? "NOT_PURCHASED" : "TEST_UNAVAILABLE",
+      error: lastErrorMessage,
+      details,
+      instructions,
+    });
+  } catch (err: any) {
+    req.log.error({ err }, "test-start failed");
+    if (!res.headersSent) {
+      res.status(502).json({ success: false, error: "Failed to load test" });
+    }
+  }
+});
+
+proxyRouter.post("/test-submit", async (req, res) => {
+  try {
+    const body = (req.body && typeof req.body === "object" ? req.body : {}) as Record<string, any>;
+    const batchId = String(body.batchId || "").trim();
+    const testId = String(body.testId || "").trim();
+    const mappingId = String(body.mappingId || "").trim();
+
+    if (!batchId || !testId) {
+      res.status(400).json({ success: false, error: "batchId and testId are required" });
+      return;
+    }
+
+    const now = Date.now();
+    const cachedAns = TEST_ANSWER_CACHE.get(testId);
+    if (cachedAns && cachedAns.expiresAt > now && Object.keys(cachedAns.answers).length > 0) {
+      applySiteCors(req, res);
+      res.json({ success: true, answerKey: cachedAns.answers });
+      return;
+    }
+
+    const backends = await getTestBackends(batchId);
+
+    // 1. Check my-result across backends first (non-destructive if already attempted)
+    for (const backend of backends) {
+      const mr = await fetchAnswerKeyViaMyResult(backend, testId, batchId);
+      if (mr && Object.keys(mr.answers).length > 0) {
+        TEST_ANSWER_CACHE.set(testId, {
+          answers: mr.answers,
+          expiresAt: Date.now() + TEST_ANSWER_TTL_MS,
+        });
+        applySiteCors(req, res);
+        res.json({ success: true, answerKey: mr.answers });
+        return;
+      }
+    }
+
+    // 2. Submit active mappingId to unlock preview-test solutions
+    if (mappingId) {
+      for (const backend of backends) {
+        try {
+          const submitRes = await fetchJsonSafe(
+            `${backend.baseUrl}/v3/test-service/tests/mapping/${encodeURIComponent(mappingId)}/submit-test`,
+            backend.headers(),
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ type: "Submit", questionsResponses: [] }),
+            },
+            12000,
+          );
+          if (submitRes.status >= 200 && submitRes.status < 300) {
+            const pv = await fetchJsonSafe(
+              `${backend.baseUrl}/v3/test-service/tests/mapping/${encodeURIComponent(mappingId)}/preview-test`,
+              backend.headers(),
+              undefined,
+              12000,
+            );
+            if (pv.status === 200 && pv.json?.success && pv.json?.data) {
+              const answers = extractAnswersFromPreview(pv.json.data);
+              if (Object.keys(answers).length > 0) {
+                TEST_ANSWER_CACHE.set(testId, {
+                  answers,
+                  expiresAt: Date.now() + TEST_ANSWER_TTL_MS,
+                });
+                applySiteCors(req, res);
+                res.json({ success: true, answerKey: answers });
+                return;
+              }
+            }
+          }
+        } catch {
+          // try next backend
+        }
+      }
+    }
+
+    applySiteCors(req, res);
+    res.json({ success: true, answerKey: {} });
+  } catch (err: any) {
+    req.log.error({ err }, "test-submit failed");
+    if (!res.headersSent) {
+      res.status(502).json({ success: false, error: "Failed to submit test" });
     }
   }
 });

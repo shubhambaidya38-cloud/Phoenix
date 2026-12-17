@@ -47,8 +47,28 @@ let cachedResolversAt = 0;
 const RESOLVERS_TTL_MS = 30_000;
 
 const RESOLVED_STREAM_CACHE = new Map<string, DynamicResolvedStream>();
+const LAST_RESOLVER_BY_KEY = new Map<string, string>();
+const KNOWN_CLEARKEY_CACHE = new Map<string, Record<string, string>>();
 const SHORT_SIGNED_TTL_MS = 90_000;
 const UNSIGNED_STREAM_TTL_MS = 10 * 60_000;
+
+export function rememberClearKeys(
+  id: string,
+  clearKeys: Record<string, string> | null | undefined
+): void {
+  if (!id || !clearKeys || typeof clearKeys !== "object" || Object.keys(clearKeys).length === 0) {
+    return;
+  }
+  if (KNOWN_CLEARKEY_CACHE.size > 500) {
+    const oldest = KNOWN_CLEARKEY_CACHE.keys().next().value;
+    if (oldest) KNOWN_CLEARKEY_CACHE.delete(oldest);
+  }
+  KNOWN_CLEARKEY_CACHE.set(id, clearKeys);
+}
+
+export function getKnownClearKeys(id: string): Record<string, string> | null {
+  return id ? (KNOWN_CLEARKEY_CACHE.get(id) ?? null) : null;
+}
 
 export function invalidateVideoResolversCache(): void {
   cachedResolversAt = 0;
@@ -334,11 +354,21 @@ export function parseUniversalStreamPayload(
       : 0;
 
   let sigExpRaw = Number(inner?.signatureExpireAt || decoded?.signatureExpireAt || 0);
+  if (Number.isFinite(sigExpRaw) && sigExpRaw > 1_000_000_000 && sigExpRaw < 1_000_000_000_000) {
+    sigExpRaw *= 1000;
+  }
   if (!Number.isFinite(sigExpRaw) || sigExpRaw <= 0) {
-    const isoExp = inner?.expiresAt || decoded?.expiresAt;
-    if (typeof isoExp === "string" && isoExp) {
-      const parsedMs = Date.parse(isoExp);
-      if (Number.isFinite(parsedMs) && parsedMs > 0) sigExpRaw = parsedMs;
+    const rawIso = inner?.expiresAt ?? decoded?.expiresAt;
+    if (typeof rawIso === "number" && Number.isFinite(rawIso) && rawIso > 1_000_000_000) {
+      sigExpRaw = rawIso < 1_000_000_000_000 ? rawIso * 1000 : rawIso;
+    } else if (typeof rawIso === "string" && rawIso) {
+      const asNum = Number(rawIso);
+      if (Number.isFinite(asNum) && asNum > 1_000_000_000) {
+        sigExpRaw = asNum < 1_000_000_000_000 ? asNum * 1000 : asNum;
+      } else {
+        const parsedMs = Date.parse(rawIso);
+        if (Number.isFinite(parsedMs) && parsedMs > 0) sigExpRaw = parsedMs;
+      }
     }
   }
 
@@ -386,7 +416,10 @@ export function parseUniversalStreamPayload(
         ? SHORT_SIGNED_TTL_MS
         : UNSIGNED_STREAM_TTL_MS;
 
-  const rawRefreshAt = Number(inner?.signatureRefreshAt || decoded?.signatureRefreshAt || 0);
+  let rawRefreshAt = Number(inner?.signatureRefreshAt || decoded?.signatureRefreshAt || inner?.refreshAt || decoded?.refreshAt || 0);
+  if (Number.isFinite(rawRefreshAt) && rawRefreshAt > 1_000_000_000 && rawRefreshAt < 1_000_000_000_000) {
+    rawRefreshAt *= 1000;
+  }
   const adjustedRefreshAt =
     Number.isFinite(rawRefreshAt) && rawRefreshAt > 1_000_000_000_000
       ? rawRefreshAt + clockSkewMs
@@ -509,11 +542,22 @@ export async function resolveWithDynamicResolvers(ctx: {
     RESOLVED_STREAM_CACHE.delete(cacheKey);
   } else {
     const cached = RESOLVED_STREAM_CACHE.get(cacheKey);
-    if (cached && cached.expiresAt > Date.now() + 5_000) {
+    const hasValidCachedKeys =
+      cached?.format !== "dash" ||
+      Boolean(cached.clearKeys && Object.keys(cached.clearKeys).length > 0) ||
+      Boolean(getKnownClearKeys(ctx.childId));
+    const hasFreshSignature =
+      !cached?.signatureExpireAt || cached.signatureExpireAt > Date.now() + 25_000;
+    if (cached && cached.expiresAt > Date.now() + 5_000 && hasValidCachedKeys && hasFreshSignature) {
       const now = Date.now();
       const remainingMs = cached.signatureExpireAt ? Math.max(0, cached.signatureExpireAt - now) : cached.expiresInMs;
+      const effectiveClearKeys =
+        cached.clearKeys && Object.keys(cached.clearKeys).length > 0
+          ? cached.clearKeys
+          : getKnownClearKeys(ctx.childId);
       return {
         ...cached,
+        clearKeys: effectiveClearKeys,
         expiresInMs: remainingMs,
         refreshInMs:
           remainingMs !== undefined
@@ -529,7 +573,7 @@ export async function resolveWithDynamicResolvers(ctx: {
   const resolvers = (await getVideoResolvers()).filter((r) => r.enabled);
   if (resolvers.length === 0) return null;
 
-  const perResolverTimeoutMs = ctx.forceRefresh ? 15_000 : 15_000;
+  const perResolverTimeoutMs = ctx.forceRefresh ? 9_500 : 9_500;
 
   const tryResolver = async (resolver: VideoResolverConfig): Promise<DynamicResolvedStream> => {
     const targetUrl = fillUrlTemplate(resolver.urlTemplate, ctx);
@@ -546,39 +590,73 @@ export async function resolveWithDynamicResolvers(ctx: {
     const data: any = await res.json().catch(() => null);
     const parsed = parseUniversalStreamPayload(data, targetUrl, resolver);
     if (!parsed) throw new Error("Unparseable stream response");
+    if (parsed.clearKeys && Object.keys(parsed.clearKeys).length > 0) {
+      rememberClearKeys(ctx.childId, parsed.clearKeys);
+    } else if (parsed.format === "dash") {
+      const known = getKnownClearKeys(ctx.childId);
+      if (known) {
+        parsed.clearKeys = known;
+      } else {
+        throw new Error(`DASH stream from ${resolver.name} missing clearKeys`);
+      }
+    }
     return parsed;
   };
 
   try {
+    // Prefer the resolver that already succeeded for this video so background signature refreshes
+    // keep the exact same CDN base path and never trigger a mid-playback player reload.
+    const preferredId = LAST_RESOLVER_BY_KEY.get(cacheKey);
+    const preferredResolver = preferredId ? resolvers.find((r) => r.id === preferredId) : undefined;
+    if (preferredResolver) {
+      try {
+        const preferredResult = await tryResolver(preferredResolver);
+        if ((preferredResult.expiresInMs ?? 0) > 10_000) {
+          if (preferredResult.expiresAt > Date.now()) {
+            RESOLVED_STREAM_CACHE.set(cacheKey, preferredResult);
+          }
+          return preferredResult;
+        }
+      } catch {
+        // Fall through to parallel resolution across all enabled resolvers
+      }
+    }
+
     // Query each enabled resolver once in parallel; immediately accept one with >= 35s remaining lifetime,
     // or wait for all settled to pick the freshest signature (> 3s remaining) across providers.
-    const resolverPromises = resolvers.map((r) => tryResolver(r));
+    const resolverPromises = resolvers.map((r) =>
+      tryResolver(r).then((parsed) => ({ resolverId: r.id, parsed }))
+    );
 
-    const results = await Promise.race([
+    const winner = await Promise.race([
       Promise.any(
         resolverPromises.map(async (p) => {
-          const parsed = await p;
-          if ((parsed.expiresInMs ?? 0) < 35_000) {
+          const item = await p;
+          if ((item.parsed.expiresInMs ?? 0) < 35_000) {
             throw new Error("Short-TTL stream");
           }
-          return parsed;
+          return item;
         })
       ),
       Promise.allSettled(resolverPromises).then((settled) => {
         const valid = settled
-          .filter((s): s is PromiseFulfilledResult<DynamicResolvedStream> => s.status === "fulfilled")
+          .filter(
+            (s): s is PromiseFulfilledResult<{ resolverId: string; parsed: DynamicResolvedStream }> =>
+              s.status === "fulfilled"
+          )
           .map((s) => s.value)
-          .filter((v) => (v.expiresInMs ?? 0) > 3_000);
+          .filter((v) => (v.parsed.expiresInMs ?? 0) > 3_000);
         if (valid.length === 0) throw new Error("No fresh streams resolved");
-        valid.sort((a, b) => (b.expiresInMs ?? 0) - (a.expiresInMs ?? 0));
+        valid.sort((a, b) => (b.parsed.expiresInMs ?? 0) - (a.parsed.expiresInMs ?? 0));
         return valid[0];
       }),
     ]);
 
-    if (results.expiresAt > Date.now()) {
-      RESOLVED_STREAM_CACHE.set(cacheKey, results);
+    LAST_RESOLVER_BY_KEY.set(cacheKey, winner.resolverId);
+    if (winner.parsed.expiresAt > Date.now()) {
+      RESOLVED_STREAM_CACHE.set(cacheKey, winner.parsed);
     }
-    return results;
+    return winner.parsed;
   } catch {
     return null;
   }

@@ -3,6 +3,7 @@ import path from "path";
 import { fileURLToPath } from "node:url";
 import { db, siteSettingsTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
+import { fetchPwMarcoJson, getPwMarcoBaseUrl } from "./pwMarcoFallback";
 
 const currentDir =
   typeof __dirname !== "undefined"
@@ -535,13 +536,67 @@ async function resolveViaStudyForAll(
   return null;
 }
 
+async function resolveViaPwMarco(
+  batchId: string,
+  subjectId: string,
+  pdfId: string,
+  attachmentId?: string
+): Promise<ResolvedPdf | null> {
+  if (!batchId || !pdfId) return null;
+  try {
+    const qs = new URLSearchParams({
+      BatchId: batchId,
+      SubjectId: subjectId || "",
+      PdfId: pdfId,
+    });
+    if (attachmentId) qs.set("AttachmentId", attachmentId);
+    const r = await fetchPwMarcoJson(`/api/GetPdf?${qs.toString()}`, { timeoutMs: 6500 });
+    const d = r.data?.data;
+    if (!d) return null;
+
+    if (typeof d.key === "string" && d.key.trim()) {
+      const baseUrl = d.baseUrl || "https://static.pw.live/";
+      const fullUrl = d.key.startsWith("http") ? d.key : `${baseUrl}${d.key}`;
+      return {
+        _id: d._id || attachmentId || pdfId,
+        baseUrl,
+        key: d.key,
+        name: d.name || "Class Notes.pdf",
+        status: d.status || "Active",
+        type: d.type || "ADMIN",
+        fullUrl,
+      };
+    }
+
+    if (typeof d.url === "string" && d.url.trim()) {
+      const base = await getPwMarcoBaseUrl();
+      const fullUrl = d.url.startsWith("http")
+        ? d.url
+        : `${base}${d.url.startsWith("/") ? "" : "/"}${d.url}`;
+      return {
+        _id: d._id || attachmentId || pdfId,
+        baseUrl: `${base}/`,
+        key: d.url.replace(/^\/+/, ""),
+        name: d.name || "Class Notes.pdf",
+        status: d.status || "Active",
+        type: d.type || "ADMIN",
+        fullUrl,
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
 /**
  * Master PDF key resolver:
  * 1. Checks memory & persistent disk cache
- * 2. Checks studyforall-pw.ai.studio/api/GetPdf (primary live source)
- * 3. Checks direct upstream schedule-details (fallback for Notes & DPPs)
- * 4. Checks local Chrome CDP bridge (if available)
- * 5. Checks pwthor HTTP API as legacy fallback
+ * 2. Checks pwMarco GetPdf (fast active live source)
+ * 3. Checks studyforall-pw.ai.studio/api/GetPdf
+ * 4. Checks direct upstream schedule-details (fallback for Notes & DPPs)
+ * 5. Checks local Chrome CDP bridge (if available)
+ * 6. Checks pwthor HTTP API as legacy fallback
  */
 export async function resolvePdfKey(
   batchId: string,
@@ -575,10 +630,16 @@ export async function resolvePdfKey(
     return resolved;
   };
 
-  // 2. Primary live resolver (studyforall-pw.ai.studio)
-  const studyForAllResolved = await resolveViaStudyForAll(batchId, subjectId, pdfId, homeworkId, attachmentId);
+  // 2. pwMarco GetPdf + studyforall-pw.ai.studio in parallel
+  const [marcoResolved, studyForAllResolved] = await Promise.all([
+    resolveViaPwMarco(batchId, subjectId, pdfId, attachmentId),
+    resolveViaStudyForAll(batchId, subjectId, pdfId, homeworkId, attachmentId),
+  ]);
   if (studyForAllResolved && studyForAllResolved.key) {
     return cacheAndReturn(studyForAllResolved);
+  }
+  if (marcoResolved && (marcoResolved.key || marcoResolved.fullUrl)) {
+    return cacheAndReturn(marcoResolved);
   }
 
   // 3. Direct upstream schedule-details check (handles Notes, DPPs, and direct attachments)

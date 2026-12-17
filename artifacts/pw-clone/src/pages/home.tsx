@@ -5,7 +5,6 @@ import { useBatches, type Batch } from "@/hooks/usePWApi";
 import { useEnrolledBatches } from "@/hooks/useEnrolledBatches";
 import { useCustomBatches } from "@/hooks/useCustomBatches";
 import { useWatchHistory, type WatchHistoryItem } from "@/hooks/useWatchHistory";
-import { usePinnedChapters } from "@/hooks/usePinnedChapters";
 import { useSiteConfig } from "@/hooks/useSiteConfig";
 import { useInfinitePracticeSetting } from "@/hooks/useAdmin";
 import { Layout } from "@/components/layout";
@@ -18,11 +17,7 @@ import {
   History,
   Layers,
   Loader2,
-  Pin,
-  PinOff,
   Play,
-  PlaySquare,
-  FileText,
   Trash2,
   X,
 } from "lucide-react";
@@ -69,62 +64,6 @@ function TelegramIcon() {
     <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
       <path d="M21.8 3.2 18.6 20c-.24 1.19-.88 1.48-1.78.92l-4.92-3.63-2.38 2.29c-.26.26-.48.48-.98.48l.35-5.01 9.12-8.24c.4-.35-.09-.55-.62-.2L6.12 13.7l-4.86-1.52c-1.06-.33-1.08-1.06.22-1.57L20.5 3.1c.87-.32 1.63.21 1.3 1.1Z" />
     </svg>
-  );
-}
-
-function PinnedChaptersStrip() {
-  const { pinned, unpin } = usePinnedChapters();
-  if (pinned.length === 0) return null;
-
-  return (
-    <div style={{ marginBottom: 20 }}>
-      <div className="flex items-center gap-2 mb-2.5">
-        <Pin className="w-4 h-4 text-amber-400 fill-current" />
-        <h2 className="text-sm font-bold">Pinned Chapters</h2>
-        <span className="text-xs text-muted-foreground bg-secondary px-1.5 py-0.5 rounded-full">
-          {pinned.length}
-        </span>
-      </div>
-      <div className="flex gap-3 overflow-x-auto pb-2" style={{ WebkitOverflowScrolling: "touch" }}>
-        {pinned.map((chapter) => (
-          <div
-            key={chapter.topicId}
-            className="relative flex-shrink-0 w-56 bg-card border border-border rounded-xl overflow-hidden hover:border-primary transition-colors group"
-          >
-            <Link href={chapter.href} className="block p-3.5">
-              <div className="flex items-center gap-2 mb-1.5">
-                <Pin className="w-3.5 h-3.5 text-amber-400 fill-current shrink-0" />
-                <span className="text-[10px] font-semibold text-amber-400 uppercase tracking-wide truncate">
-                  {chapter.batchName}
-                </span>
-              </div>
-              <p className="font-semibold text-xs leading-snug line-clamp-2 mb-1">
-                {chapter.topicName}
-              </p>
-              <p className="text-[10px] text-muted-foreground truncate mb-2">{chapter.subjectName}</p>
-              <div className="flex items-center gap-2 text-[10px] text-muted-foreground">
-                <span className="flex items-center gap-1">
-                  <PlaySquare className="w-3 h-3 text-primary" />
-                  {chapter.videoCount}
-                </span>
-                <span className="flex items-center gap-1">
-                  <FileText className="w-3 h-3" />
-                  {chapter.noteCount}
-                </span>
-              </div>
-            </Link>
-            <button
-              type="button"
-              onClick={() => unpin(chapter.topicId)}
-              title="Unpin chapter"
-              className="absolute top-2 right-2 p-1.5 rounded-md text-muted-foreground hover:text-foreground hover:bg-muted"
-            >
-              <PinOff className="w-3.5 h-3.5" />
-            </button>
-          </div>
-        ))}
-      </div>
-    </div>
   );
 }
 
@@ -602,8 +541,6 @@ export default function Home({ mode = "batches" }: { mode?: "batches" | "mybatch
             onRemove={removeFromHistory}
             onClear={clearHistory}
           />
-
-          <PinnedChaptersStrip />
 
           {/* Toolbar + Search */}
           <div className="toolbar">

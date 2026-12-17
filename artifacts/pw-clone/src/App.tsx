@@ -31,7 +31,7 @@ import Materials from "@/pages/materials";
 import Schedule from "@/pages/schedule";
 import { MyMixList, MyMixDetail } from "@/pages/my-mix";
 import DppQuiz from "@/pages/dpp-quiz";
-import BatchCalendar from "@/pages/batch-calendar";
+import TestPage from "@/pages/test";
 import RevisionPage from "@/pages/revision";
 import Dashboard from "@/pages/dashboard";
 import NotFound from "@/pages/not-found";
@@ -82,6 +82,7 @@ const PROTECTED_ROUTES = [
   "/schedule-details",
   "/materials",
   "/dpp-quiz",
+  "/test",
 ];
 
 function isProtectedContentRoute(path: string): boolean {
@@ -220,9 +221,6 @@ function Router() {
                 <Topic key={`${params.batchId}-${params.subjectId}-${params.topicId}`} />
               )}
             </Route>
-            <Route path="/batch/:batchId/calendar">
-              {(params) => <BatchCalendar key={params.batchId} />}
-            </Route>
             <Route path="/watch" component={Watch} />
             <Route path="/schedule-details" component={Watch} />
             <Route path="/live-watch" component={LiveWatch} />
@@ -235,6 +233,7 @@ function Router() {
             <Route path="/my-mix" component={MyMixList} />
             <Route path="/my-mix/:mixId" component={MyMixDetail} />
             <Route path="/dpp-quiz" component={DppQuiz} />
+            <Route path="/test" component={TestPage} />
             <Route path="/revision" component={RevisionPage} />
             <Route path="/dashboard" component={Dashboard} />
             <Route component={NotFound} />

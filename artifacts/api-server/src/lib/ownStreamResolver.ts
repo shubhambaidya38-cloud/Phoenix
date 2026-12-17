@@ -96,7 +96,7 @@ function maskToken(token: string): string {
   return `${token.slice(0, 10)}...${token.slice(-6)}`;
 }
 
-function buildPwHeaders(token: string): Record<string, string> {
+export function buildPwHeaders(token: string): Record<string, string> {
   return {
     Authorization: `Bearer ${token}`,
     "client-id": PW_CLIENT_ID,
@@ -109,6 +109,37 @@ function buildPwHeaders(token: string): Record<string, string> {
     "User-Agent":
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
   };
+}
+
+export async function getActivePwTokensForBatch(batchId: string): Promise<string[]> {
+  const tokens = await getConfiguredPwTokens();
+  if (tokens.length === 0) return [];
+
+  const now = Date.now();
+  const activeTokens = tokens.filter((t) => {
+    const { expMs } = decodeJwtClaims(t);
+    return !expMs || expMs > now + 60_000;
+  });
+  if (activeTokens.length === 0) return [];
+
+  await Promise.allSettled(
+    activeTokens.map((t) => {
+      const idx = tokenBatchesCache.get(t);
+      if (!idx || now - idx.fetchedAt >= BATCH_INDEX_TTL_MS) {
+        return getTokenBatches(t).catch(() => undefined);
+      }
+      return Promise.resolve();
+    }),
+  );
+
+  const enrolledFirst: string[] = [];
+  const otherTokens: string[] = [];
+  for (const t of activeTokens) {
+    const idx = tokenBatchesCache.get(t);
+    if (batchId && idx?.batchIds.has(batchId)) enrolledFirst.push(t);
+    else otherTokens.push(t);
+  }
+  return [...enrolledFirst, ...otherTokens];
 }
 
 export async function getConfiguredPwTokens(): Promise<string[]> {

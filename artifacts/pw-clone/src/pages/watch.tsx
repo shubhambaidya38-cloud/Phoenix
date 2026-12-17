@@ -118,12 +118,12 @@ export default function Watch() {
   }
 
   return (
-    <div className="w-full h-screen bg-black flex overflow-hidden min-h-0 relative select-none">
+    <div className="fixed inset-0 w-full h-[100dvh] bg-black flex overflow-hidden min-h-0 select-none">
       <div className="flex-1 relative h-full min-w-0 bg-black">
         <DrmPlayer
           ref={playerRef}
           batchId={params.batchId}
-          subjectId={resolvedSubjectId || params.subjectId}
+          subjectId={params.subjectId || resolvedSubjectId}
           childId={params.videoId}
           title={title}
           poster={poster}
@@ -138,7 +138,7 @@ export default function Watch() {
 
       {/* ── Slides Drawer ──────────────────────────────────────── */}
       {showSlides && (
-        <aside className="w-80 h-full bg-zinc-950 border-l border-zinc-800 flex flex-col shrink-0 z-50">
+        <aside className="fixed inset-y-0 right-0 w-80 max-w-[85vw] sm:static sm:w-80 h-full bg-zinc-950 border-l border-zinc-800 flex flex-col shrink-0 z-50">
             <div className="flex items-center justify-between p-4 border-b border-zinc-800">
               <h3 className="text-white font-semibold text-sm">Slides Timeline</h3>
               <button
