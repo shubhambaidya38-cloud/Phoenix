@@ -573,7 +573,31 @@ export async function resolveWithDynamicResolvers(ctx: {
   const resolvers = (await getVideoResolvers()).filter((r) => r.enabled);
   if (resolvers.length === 0) return null;
 
-  const perResolverTimeoutMs = ctx.forceRefresh ? 9_500 : 9_500;
+  const perResolverTimeoutMs = ctx.forceRefresh ? 6_500 : 6_500;
+
+  const verifyExternalProxyHost = async (streamUrl: string): Promise<void> => {
+    const low = streamUrl.toLowerCase();
+    if (!low.includes("streamvideo.co.in") && !low.includes("stream.testuk.org")) return;
+    try {
+      const probe = await fetch(streamUrl, {
+        headers: {
+          "User-Agent":
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+          Range: "bytes=0-63",
+          Referer: "https://peedablu.com/",
+          Origin: "https://peedablu.com",
+          Accept: "*/*",
+        },
+        signal: AbortSignal.timeout(1800),
+      });
+      const ct = (probe.headers.get("content-type") || "").toLowerCase();
+      if (!probe.ok || probe.status === 403 || ct.includes("text/html")) {
+        throw new Error(`Blocked proxy stream (${probe.status})`);
+      }
+    } catch (err: any) {
+      throw new Error(err?.message || "Blocked proxy stream");
+    }
+  };
 
   const tryResolver = async (resolver: VideoResolverConfig): Promise<DynamicResolvedStream> => {
     const targetUrl = fillUrlTemplate(resolver.urlTemplate, ctx);
@@ -590,6 +614,7 @@ export async function resolveWithDynamicResolvers(ctx: {
     const data: any = await res.json().catch(() => null);
     const parsed = parseUniversalStreamPayload(data, targetUrl, resolver);
     if (!parsed) throw new Error("Unparseable stream response");
+    await verifyExternalProxyHost(parsed.url);
     if (parsed.clearKeys && Object.keys(parsed.clearKeys).length > 0) {
       rememberClearKeys(ctx.childId, parsed.clearKeys);
     } else if (parsed.format === "dash") {

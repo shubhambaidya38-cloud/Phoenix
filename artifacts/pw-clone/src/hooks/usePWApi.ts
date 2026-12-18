@@ -110,19 +110,31 @@ export interface NoteContent {
   attachmentIds?: Attachment[];
 }
 
+export function isValidPdfUrl(raw: string): boolean {
+  if (!raw || typeof raw !== "string") return false;
+  try {
+    const parsed = new URL(raw.startsWith("http") ? raw : `https://${raw}`);
+    return Boolean(parsed.pathname && parsed.pathname !== "/" && parsed.pathname !== "/undefined" && parsed.pathname !== "/null");
+  } catch {
+    return false;
+  }
+}
+
 export function getPdfUrl(attachment: Attachment): string {
   if (!attachment) return "";
+  const rawKey = typeof attachment.key === "string" ? attachment.key.trim() : "";
+  const cleanKey = rawKey && rawKey !== "undefined" && rawKey !== "null" ? rawKey : "";
   let raw = "";
-  if (attachment.key && typeof attachment.key === "string" && attachment.key.trim() !== "") {
+  if (cleanKey) {
     raw = attachment.baseUrl
-      ? `${attachment.baseUrl}${attachment.key}`
-      : attachment.key;
+      ? `${attachment.baseUrl}${cleanKey}`
+      : cleanKey;
   } else if ((attachment as any).url && typeof (attachment as any).url === "string" && /^https?:\/\//i.test((attachment as any).url)) {
-    raw = (attachment as any).url;
+    raw = (attachment as any).url.trim();
   }
   if (!raw) return "";
   if (!raw.startsWith("http")) raw = `https://${raw}`;
-  return raw;
+  return isValidPdfUrl(raw) ? raw : "";
 }
 
 export interface AttachmentUrlItem {
@@ -136,18 +148,30 @@ export async function resolvePdfUrl(
   batchId: string,
   subjectId: string,
   pdfId: string,
-  homeworkId?: string
+  homeworkId?: string,
+  attachmentId?: string
 ): Promise<string | null> {
-  const query = `BatchId=${encodeURIComponent(batchId)}&SubjectId=${encodeURIComponent(subjectId)}&PdfId=${encodeURIComponent(pdfId)}&HomeworkId=${encodeURIComponent(homeworkId || "")}`;
+  const qs = new URLSearchParams({
+    BatchId: batchId,
+    SubjectId: subjectId,
+    PdfId: pdfId,
+    HomeworkId: homeworkId || "",
+  });
+  if (attachmentId) qs.set("AttachmentId", attachmentId);
 
-  // Try backend API server (/api/GetPdf)
   try {
-    const backendUrl = apiUrl(`/GetPdf?${query}`);
+    const backendUrl = apiUrl(`/GetPdf?${qs.toString()}`);
     const res = await fetch(backendUrl, { signal: AbortSignal.timeout(10000) });
     if (res.ok) {
       const json = await res.json();
-      if (json.data?.key) {
-        return json.data.fullUrl || ((json.data.baseUrl || "https://static.pw.live/") + json.data.key);
+      const d = json?.data;
+      const candidate =
+        d?.fullUrl ||
+        (d?.key && d.key !== "undefined" && d.key !== "null"
+          ? `${d.baseUrl || "https://static.pw.live/"}${d.key}`
+          : "");
+      if (isValidPdfUrl(candidate)) {
+        return candidate;
       }
     }
   } catch (err) {

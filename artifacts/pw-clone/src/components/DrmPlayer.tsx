@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState, useCallback, useImperativeHandle, forwardRef, useMemo } from "react";
-import { RefreshCw, Play, Tv } from "lucide-react";
+import { RefreshCw } from "lucide-react";
 import { apiUrl } from "@/lib/apiUrl";
 import { TelegramVideoPlayer } from "@/components/TelegramVideoPlayer";
-import { SnakeEntryOverlay, type SnakeOverlayPhase } from "@/components/SnakeEntryOverlay";
+import { PdfViewerModal } from "@/components/PdfViewerModal";
 import { useSiteConfig } from "@/hooks/useSiteConfig";
 
 import { PW_API } from "@/lib/pwApiStore";
@@ -192,6 +192,7 @@ function proxyUrl(
   const isMarco =
     u.includes("/recorded-stream/") ||
     u.includes("/api/ls/") ||
+    u.includes("/api/lm/") ||
     u.includes("pwmarco") ||
     Boolean(opts?.pwMarcoOrigin && u.startsWith(opts.pwMarcoOrigin));
   if (isMarco) {
@@ -391,14 +392,12 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
   const holdStartPosRef = useRef<{ x: number; y: number; pointerId: number } | null>(null);
   const lastHold2xEndTimeRef = useRef(0);
   const hasStartedOnceRef = useRef(false);
-  const isEntryGameRef = useRef(false);
-  const snakeTriggeredForVideoRef = useRef("");
   const lectureKey = `${batchId}:${subjectId}:${childId}`;
 
   const [status, setStatus] = useState<Status>("loading");
   const [, setStatusMsg] = useState("Initializing…");
   const [, setLoadProgress] = useState(0);
-  const [error, setError] = useState("");
+  const [, setError] = useState("");
   const [attempt, setAttempt] = useState(0);
   const [useEmbedPlayer, setUseEmbedPlayer] = useState(() => {
     if (typeof window !== "undefined") {
@@ -414,7 +413,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
     }
     return false;
   });
-  const [customTelegramUrl, setCustomTelegramUrl] = useState<string>("");
+  const [customTelegramUrl] = useState<string>("");
   const [youtubeEmbedUrl, setYoutubeEmbedUrl] = useState<string>("");
 
   const [playing, setPlaying] = useState(false);
@@ -433,10 +432,10 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
   const [seekTooltip, setSeekTooltip] = useState<{ time: number; pct: number } | null>(null);
   const [scrubPreviewTime, setScrubPreviewTime] = useState<number | null>(null);
 
-  // v10 Interface State
-  const [snakePhase, setSnakePhase] = useState<SnakeOverlayPhase>("hidden");
-  const [dotStep, setDotStep] = useState(1);
-  const [disturbState, setDisturbState] = useState<null | "Loading Lectutes" | "Buffering Lectutes">(null);
+  // Loader & First-Frame State
+  const [hasFirstFrame, setHasFirstFrame] = useState(false);
+  const [autoMuted, setAutoMuted] = useState(false);
+  const [disturbState, setDisturbState] = useState<null | "Loading Lecture" | "Buffering Video">(null);
   const [playerLocked, setPlayerLocked] = useState(false);
   const [lockAnimClass, setLockAnimClass] = useState<"" | "is-locked" | "is-unlocked">("");
   const [lockIdle, setLockIdle] = useState(false);
@@ -454,9 +453,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [topMenuPanel, setTopMenuPanel] = useState<"main" | "attachments">("main");
-  const [customLinkInput, setCustomLinkInput] = useState("");
-  const [isSavingCustomLink, setIsSavingCustomLink] = useState(false);
-  const [customLinkError, setCustomLinkError] = useState("");
+  const [activeAttachmentPdf, setActiveAttachmentPdf] = useState<{ name: string; url: string } | null>(null);
 
   const showVpToast = useCallback((msg: string) => {
     setVpToastMsg(msg);
@@ -474,44 +471,16 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
   }, []);
 
   const triggerDisturbanceLoaderIfDelayed = useCallback(() => {
-    if (isEntryGameRef.current || !hasStartedOnceRef.current) return;
+    if (!hasStartedOnceRef.current) return;
     if (disturbDelayTimerRef.current) clearTimeout(disturbDelayTimerRef.current);
     if (disturbTextTimerRef.current) clearTimeout(disturbTextTimerRef.current);
 
     disturbDelayTimerRef.current = setTimeout(() => {
-      if (isEntryGameRef.current) return;
-      setDisturbState("Loading Lectutes");
+      setDisturbState("Loading Lecture");
       disturbTextTimerRef.current = setTimeout(() => {
-        setDisturbState((cur) => (cur ? "Buffering Lectutes" : cur));
+        setDisturbState((cur) => (cur ? "Buffering Video" : cur));
       }, 2500);
     }, 450);
-  }, []);
-
-  const enterWithGameFirst = useCallback(() => {
-    hideDisturbanceLoader();
-    if (zoomExitTimerRef.current) clearTimeout(zoomExitTimerRef.current);
-    isEntryGameRef.current = true;
-    setSnakePhase("active");
-  }, [hideDisturbanceLoader]);
-
-  const forceStopSnake = useCallback(() => {
-    if (zoomExitTimerRef.current) clearTimeout(zoomExitTimerRef.current);
-    isEntryGameRef.current = false;
-    setSnakePhase("hidden");
-  }, []);
-
-  const onVideoReadyToPlay = useCallback(() => {
-    if (!isEntryGameRef.current) return;
-    isEntryGameRef.current = false;
-    setSnakePhase("zoom-out");
-    if (zoomExitTimerRef.current) clearTimeout(zoomExitTimerRef.current);
-    zoomExitTimerRef.current = setTimeout(() => {
-      setSnakePhase("hidden");
-    }, 450);
-    const v = videoRef.current;
-    if (v && v.paused && (v.src || v.currentSrc)) {
-      v.play().catch(() => { });
-    }
   }, []);
 
   const menuOpenRef = useRef(false);
@@ -643,7 +612,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
       if (videoRef.current) {
         const dur = Number.isFinite(videoRef.current.duration) ? videoRef.current.duration : Infinity;
         videoRef.current.currentTime = Math.max(0, Math.min(dur, Number(t) || 0));
-        if (hasStartedOnceRef.current && !isEntryGameRef.current) {
+        if (hasStartedOnceRef.current) {
           triggerDisturbanceLoaderIfDelayed();
         }
         if (videoRef.current.paused) videoRef.current.play().catch(() => { });
@@ -652,94 +621,41 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
     }
   }), [triggerDisturbanceLoaderIfDelayed, resetHideTimer]);
 
-  const handleSaveCustomStream = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const rawInput = customLinkInput.trim();
-    if (!rawInput) return;
-
-    // Detect Telegram bot link or start_param
-    if (
-      rawInput.includes("t.me/") ||
-      rawInput.includes("AS_MultiverseRoBot") ||
-      rawInput.includes("pwxstudy.site") ||
-      (rawInput.includes("_") && !rawInput.includes("http") && !rawInput.includes("eyJ"))
-    ) {
-      setCustomTelegramUrl(rawInput);
-      setUseTelegramPlayer(true);
-      return;
-    }
-
-    setIsSavingCustomLink(true);
-    setCustomLinkError("");
+  const safeStartPlay = useCallback(async (video: HTMLVideoElement | null) => {
+    if (!video) return;
     try {
-      const res = await fetch(`${PROXY_BASE}/save-stream`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          childId,
-          streamUrl: customLinkInput.trim(),
-          mediaToken: customLinkInput.trim()
-        })
-      });
-      const data = await res.json();
-      if (data?.success && data?.data?.url) {
-        localStorage.setItem(`pw_custom_stream_${childId}`, JSON.stringify({
-          hlsUrl: data.data.url,
-          clearKeys: data.data.clearKeys
-        }));
-        drmCache.set(`${batchId}:${subjectId}:${childId}`, {
-          hlsUrl: data.data.url,
-          clearKeys: data.data.clearKeys
-        });
-        recoveryAttemptsRef.current = 0;
-        setAttempt(a => a + 1);
-      } else {
-        setCustomLinkError(data?.message || "Invalid link or could not resolve stream.");
-      }
+      await video.play();
     } catch (err: any) {
-      setCustomLinkError(err.message || "Network error while saving stream.");
-    } finally {
-      setIsSavingCustomLink(false);
+      if (err?.name === "NotAllowedError" && !video.muted) {
+        video.muted = true;
+        setMuted(true);
+        setAutoMuted(true);
+        try {
+          await video.play();
+        } catch {
+          // wait for user gesture
+        }
+      }
     }
-  };
-
-  // Animated dots for Snake entry overlay & mid-playback loader
-  useEffect(() => {
-    const id = setInterval(() => {
-      setDotStep((prev) => (prev >= 4 ? 1 : prev + 1));
-    }, 320);
-    return () => clearInterval(id);
   }, []);
 
-  // Start Snake entry game once per lecture while video loads in the background;
-  // never re-trigger on reconnect attempts, buffering, or player interactions
+  // Reset first-frame loader cleanly per lecture
   useEffect(() => {
-    if (useEmbedPlayer || useTelegramPlayer) {
-      forceStopSnake();
-      return;
-    }
-    if (!batchId || !childId) {
-      forceStopSnake();
-      return;
-    }
-    if (snakeTriggeredForVideoRef.current !== lectureKey) {
-      snakeTriggeredForVideoRef.current = lectureKey;
-      hasStartedOnceRef.current = false;
-      enterWithGameFirst();
-    }
+    hasStartedOnceRef.current = false;
+    setHasFirstFrame(false);
+    setAutoMuted(false);
     return () => {
       if (zoomExitTimerRef.current) clearTimeout(zoomExitTimerRef.current);
       if (disturbDelayTimerRef.current) clearTimeout(disturbDelayTimerRef.current);
       if (disturbTextTimerRef.current) clearTimeout(disturbTextTimerRef.current);
     };
-  }, [lectureKey, batchId, childId, useEmbedPlayer, useTelegramPlayer, enterWithGameFirst, forceStopSnake]);
+  }, [lectureKey, batchId, childId]);
 
   useEffect(() => {
     if (status === "error") {
-      forceStopSnake();
       hideDisturbanceLoader();
     }
-  }, [status, forceStopSnake, hideDisturbanceLoader]);
+  }, [status, hideDisturbanceLoader]);
 
   // Simulate loading progress (kept for setup lifecycle compatibility)
   useEffect(() => {
@@ -856,10 +772,10 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
     const prefQs = preferredSource ? `&preferredSource=${encodeURIComponent(preferredSource)}` : "";
     const encodedTitle = titleRef.current ? `&title=${encodeURIComponent(titleRef.current)}` : "";
 
-    // 1. Primary fast parallel endpoint (backend races own-tokens + lecture-stream + dynamic resolvers + learnbyakp)
+    // 1. Primary fast parallel endpoint (backend races own-tokens + lecture-stream + dynamic resolvers)
     try {
       const primQs = `?batchId=${encodeURIComponent(batchId)}&subjectId=${encodeURIComponent(subjectId)}&childId=${encodeURIComponent(childId)}&lectureId=${encodeURIComponent(childId)}&scheduleId=${encodeURIComponent(childId)}${encodedTitle}${refreshQs}${prefQs}`;
-      const primRes = await fetchWithTimeout(`${PROXY_BASE}/pwmarco-primary-stream${primQs}`, 16_000);
+      const primRes = await fetchWithTimeout(`${PROXY_BASE}/pwmarco-primary-stream${primQs}`, 7_500);
       if (primRes.ok) {
         const primData = await primRes.json();
         const sessionCookie = typeof primData?.sessionCookie === "string" ? primData.sessionCookie : undefined;
@@ -927,7 +843,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
       try {
         resolved = await Promise.any([
           raceFallback(async () => {
-            const pwMarcoRes = await fetchWithTimeout(`${PROXY_BASE}${apiEndpoint}${legacyQs}`, 6_500);
+            const pwMarcoRes = await fetchWithTimeout(`${PROXY_BASE}${apiEndpoint}${legacyQs}`, 4_500);
             if (!pwMarcoRes.ok) return null;
             const data = await pwMarcoRes.json();
             const sessionCookie = typeof data?.sessionCookie === "string" ? data.sessionCookie : undefined;
@@ -970,21 +886,36 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
             return null;
           }),
           raceFallback(async () => {
+            const rsRes = await fetchWithTimeout(
+              `${PROXY_BASE}/resolve-stream?batchId=${encodeURIComponent(batchId)}&subjectId=${encodeURIComponent(subjectId)}&videoId=${encodeURIComponent(childId)}`,
+              5_500,
+            );
+            if (!rsRes.ok) return null;
+            const rsData = await rsRes.json();
+            const url = rsData?.streamUrl || rsData?.url;
+            return url ? { videoUrl: url, clearKeys: rsData?.clearKeys || undefined } : null;
+          }),
+          raceFallback(async () => {
+            const akpRes = await fetchWithTimeout(
+              `${PROXY_BASE}/akp-video-url?batchId=${encodeURIComponent(batchId)}&subjectId=${encodeURIComponent(subjectId)}&childId=${encodeURIComponent(childId)}`,
+              5_500,
+            );
+            if (!akpRes.ok) return null;
+            const akpData = await akpRes.json();
+            const url =
+              akpData?.url ||
+              akpData?.directUrl ||
+              akpData?.streamUrl ||
+              akpData?.signedUrl ||
+              akpData?.data?.url;
+            return url ? { videoUrl: url, clearKeys: akpData?.clearKeys || akpData?.data?.clearKeys } : null;
+          }),
+          raceFallback(async () => {
             const pvRes = await fetchWithTimeout(`${PROXY_BASE}/pw-video/${encodeURIComponent(childId)}`, 5_500);
             if (!pvRes.ok) return null;
             const pvData = await pvRes.json();
             const url = pvData?.data?.videoUrl || pvData?.data?.url;
             return url ? { videoUrl: url, clearKeys: pvData?.data?.clearKeys } : null;
-          }),
-          raceFallback(async () => {
-            const slidesRes = await fetchWithTimeout(
-              `${PW_API}/v1/batches/${batchId}/subject/${subjectId}/schedule/${childId}/slides`,
-              4_500,
-            );
-            if (!slidesRes.ok) return null;
-            const slidesData = await slidesRes.json();
-            const url = slidesData?.data?.url;
-            return url ? { videoUrl: url } : null;
           }),
           raceFallback(async () => {
             const videoRes = await fetchWithTimeout(
@@ -1208,6 +1139,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
       setError("");
       setPlaying(false);
       if (!isMidPlaybackRecovery) {
+        setHasFirstFrame(false);
         setCurrentTime(0);
         setDuration(0);
       }
@@ -1215,7 +1147,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
       setActiveQuality("auto");
 
       try {
-        await refreshVideoProxyUrl();
+        void refreshVideoProxyUrl();
         const cacheKey = `${batchId}:${subjectId}:${childId}`;
         const shouldForceRefresh = forceNextRefreshRef.current;
         forceNextRefreshRef.current = false;
@@ -1358,8 +1290,8 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
           activeStreamRef.current = null;
           recoveryAttemptsRef.current = 0;
           setYoutubeEmbedUrl(ytEmbed);
+          setHasFirstFrame(true);
           setStatus("ready");
-          onVideoReadyToPlay();
           return;
         }
 
@@ -1394,9 +1326,13 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
               lowLatencyMode: false,
               startFragPrefetch: true,
               startPosition: resumeStartSec > 0 ? resumeStartSec : -1,
-              maxBufferLength: isDisguisedChunk ? 330 : 30,
-              maxMaxBufferLength: isDisguisedChunk ? 600 : 120,
-              maxBufferSize: 60 * 1024 * 1024,
+              maxBufferLength: isDisguisedChunk ? 330 : 60,
+              maxMaxBufferLength: isDisguisedChunk ? 600 : 180,
+              maxBufferSize: 80 * 1024 * 1024,
+              fragLoadingTimeOut: 45_000,
+              manifestLoadingTimeOut: 30_000,
+              fragLoadingMaxRetry: 4,
+              fragLoadingRetryDelay: 500,
               xhrSetup: (xhr: XMLHttpRequest, reqUrl: string) => {
                 const live = activeStreamRef.current;
                 const liveHlsUrl = live?.hlsUrl || hlsUrl;
@@ -1554,7 +1490,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
                 }
               } catch { }
               pendingResumeTimeRef.current = 0;
-              video.play().catch(() => { });
+              void safeStartPlay(video);
             }
             return;
           } else if (video.canPlayType("application/vnd.apple.mpegurl")) {
@@ -1570,10 +1506,37 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
                 }
               } catch { }
               pendingResumeTimeRef.current = 0;
-              video.play().catch(() => { });
+              void safeStartPlay(video);
             }
             return;
           }
+        }
+
+        /* ── Path A2: Direct MP4 Stream ─────────────────────────────── */
+        const isMp4Stream =
+          !isDashUrl &&
+          !isHlsStream &&
+          (container?.toUpperCase() === "MP4" || loUrl.endsWith(".mp4"));
+        if (isMp4Stream) {
+          video.src = proxyUrl(hlsUrl, proxyOpts);
+          video.load();
+          if (!cancelled) {
+            recoveryAttemptsRef.current = 0;
+            setStatus("ready");
+            scheduleProactiveRefresh();
+            const seekWhenReady = () => {
+              try {
+                if (resumeStartSec > 2 && resumeStartSec < (video.duration || Infinity) - 5) {
+                  video.currentTime = resumeStartSec;
+                }
+              } catch { }
+            };
+            if (video.readyState >= 1) seekWhenReady();
+            else video.addEventListener("loadedmetadata", seekWhenReady, { once: true });
+            pendingResumeTimeRef.current = 0;
+            void safeStartPlay(video);
+          }
+          return;
         }
 
         /* ── Path B: DASH / DRM Stream (Shaka Player) ───────────────── */
@@ -1588,15 +1551,18 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
         await player.attach(video);
         playerRef.current = player;
         const config: any = {
+          abr: {
+            defaultBandwidthEstimate: 1_500_000,
+          },
           streaming: {
-            bufferingGoal: 30,
-            rebufferingGoal: 2,
+            bufferingGoal: 25,
+            rebufferingGoal: 1,
             bufferBehind: 30,
             safeSeekOffset: 3,
             stallEnabled: false,
             retryParameters: {
               maxAttempts: 4,
-              baseDelay: 500,
+              baseDelay: 400,
               backoffFactor: 1.5,
               fuzzFactor: 0.3,
               timeout: 12000,
@@ -1642,7 +1608,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
               if (cur && !cur.isCustom && (isRetry || msLeft <= 15_000)) {
                 await Promise.race([
                   refreshActiveStream(true, isRetry),
-                  new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 12_000)),
+                  new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 6_500)),
                 ]);
               } else if (cur && !cur.isCustom && cur.isExpiring && Date.now() >= cur.refreshAt) {
                 refreshActiveStream(false).catch(() => {});
@@ -1866,7 +1832,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
             }
           } catch { }
           pendingResumeTimeRef.current = 0;
-          video.play().catch(() => { });
+          void safeStartPlay(video);
         }
       } catch (err: unknown) {
         if (!cancelled) {
@@ -1897,7 +1863,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
         playerRef.current = null;
       }
     };
-  }, [batchId, subjectId, childId, attempt, resolveStreamSource, refreshActiveStream, scheduleProactiveRefresh, scheduleRecovery, onVideoReadyToPlay]);
+  }, [batchId, subjectId, childId, attempt, resolveStreamSource, refreshActiveStream, scheduleProactiveRefresh, scheduleRecovery, safeStartPlay]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -1907,7 +1873,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
     };
     const onDur = () => setDuration(video.duration || 0);
     const onLoadedData = () => {
-      if (isEntryGameRef.current) onVideoReadyToPlay();
+      setHasFirstFrame(true);
     };
     const onPlay = () => {
       setPlaying(true);
@@ -1919,8 +1885,8 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
     };
     const onPlaying = () => {
       hasStartedOnceRef.current = true;
+      setHasFirstFrame(true);
       setPlaying(true);
-      onVideoReadyToPlay();
       hideDisturbanceLoader();
       resetHideTimer();
     };
@@ -1942,7 +1908,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
       if (cur?.isExpiring && Date.now() >= cur.expiresAt - 22_000) {
         refreshActiveStream(true).catch(() => {});
       }
-      if (hasStartedOnceRef.current && !isEntryGameRef.current) {
+      if (hasStartedOnceRef.current) {
         triggerDisturbanceLoaderIfDelayed();
       }
     };
@@ -1955,9 +1921,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
       if (cur?.isExpiring && Date.now() >= cur.expiresAt - 25_000) {
         refreshActiveStream(true).catch(() => {});
       }
-      if (!isEntryGameRef.current) {
-        triggerDisturbanceLoaderIfDelayed();
-      }
+      triggerDisturbanceLoaderIfDelayed();
       if (stallTimerRef.current) clearTimeout(stallTimerRef.current);
       const wasPlaying = !video.paused;
       stallTimerRef.current = setTimeout(() => {
@@ -1966,19 +1930,17 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
           saveResumeProgress(childId, video.currentTime, video.duration);
           scheduleRecovery("Video is taking too long to buffer.", { forceRefresh: true });
         }
-      }, 30000);
+      }, 12000);
     };
     const onStalled = () => {
       const cur = activeStreamRef.current;
       if (cur?.isExpiring && Date.now() >= cur.expiresAt - 25_000) {
         refreshActiveStream(true).catch(() => {});
       }
-      if (!isEntryGameRef.current) {
-        triggerDisturbanceLoaderIfDelayed();
-      }
+      triggerDisturbanceLoaderIfDelayed();
     };
     const onCanPlay = () => {
-      if (isEntryGameRef.current) onVideoReadyToPlay();
+      setHasFirstFrame(true);
       hideDisturbanceLoader();
       if (stallTimerRef.current) clearTimeout(stallTimerRef.current);
       stallTimerRef.current = null;
@@ -2013,7 +1975,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
       video.removeEventListener("stalled", onStalled);
       video.removeEventListener("canplay", onCanPlay);
     };
-  }, [status, childId, scheduleRecovery, refreshActiveStream, onVideoReadyToPlay, hideDisturbanceLoader, triggerDisturbanceLoaderIfDelayed, resetHideTimer]);
+  }, [status, childId, scheduleRecovery, refreshActiveStream, hideDisturbanceLoader, triggerDisturbanceLoaderIfDelayed, resetHideTimer]);
 
   useEffect(() => {
     if (status !== "ready") return;
@@ -2110,7 +2072,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
   useEffect(() => {
     if (status !== "ready") return;
     const onKey = (e: KeyboardEvent) => {
-      if (isEntryGameRef.current || playerLocked) return;
+      if (playerLocked) return;
       const tag = (e.target as HTMLElement).tagName;
       if (tag === "INPUT" || tag === "TEXTAREA") return;
       const v = videoRef.current;
@@ -2153,7 +2115,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
     try {
       v.currentTime = target;
       setCurrentTime(target);
-      if (hasStartedOnceRef.current && !isEntryGameRef.current) {
+      if (hasStartedOnceRef.current) {
         triggerDisturbanceLoaderIfDelayed();
       }
     } catch { }
@@ -2331,7 +2293,6 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
     if (e.pointerType === "mouse" && e.button !== 0) return;
     if (
       playerLockedRef.current ||
-      isEntryGameRef.current ||
       statusRef.current !== "ready" ||
       menuOpenRef.current ||
       showSettingsRef.current ||
@@ -2352,7 +2313,6 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
         !holdStartPosRef.current ||
         holdStartPosRef.current.pointerId !== e.pointerId ||
         playerLockedRef.current ||
-        isEntryGameRef.current ||
         statusRef.current !== "ready" ||
         menuOpenRef.current ||
         showSettingsRef.current ||
@@ -2415,7 +2375,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
     }
     setLockIdle(false);
     scheduleLockedUiHide();
-    if (playerLocked || isEntryGameRef.current) return;
+    if (playerLocked) return;
     if (status !== "ready") return;
     if (!showControlsRef.current || Date.now() - controlsShownAtRef.current < 450) {
       resetHideTimer();
@@ -2443,7 +2403,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
       return;
     }
     touchStartedHiddenRef.current = !showControlsRef.current;
-    if (playerLocked || isEntryGameRef.current) return;
+    if (playerLocked) return;
     const t = e.touches[0];
     const r = containerRef.current?.getBoundingClientRect();
     if (!r) return;
@@ -2463,7 +2423,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
     const el = containerRef.current;
     const v = videoRef.current;
     if (hold2xActiveRef.current) return;
-    if (!g || !el || playerLocked || isEntryGameRef.current || e.touches.length !== 1) return;
+    if (!g || !el || playerLocked || e.touches.length !== 1) return;
     const t = e.touches[0];
     const dyPx = Math.abs(t.clientY - g.y);
     const dxPx = Math.abs(t.clientX - g.x);
@@ -2519,7 +2479,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
     }
     setLockIdle(false);
     scheduleLockedUiHide();
-    if (playerLocked || isEntryGameRef.current) return;
+    if (playerLocked) return;
     if (status !== "ready") return;
 
     const now = Date.now();
@@ -2575,7 +2535,6 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
   const playedPct = duration > 0 ? Math.min(100, Math.max(0, (displayTime / duration) * 100)) : 0;
   const bufPct = duration > 0 ? Math.min(100, Math.max(0, (buffered / duration) * 100)) : 0;
   const qualityLabel = activeQuality === "auto" ? "Auto" : `${activeQuality}p`;
-  const dotsText = ".".repeat(dotStep);
 
   const normalizedSlides = useMemo(() => {
     if (!Array.isArray(slides) || slides.length === 0) return [];
@@ -2669,7 +2628,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
   }
 
   if (useEmbedPlayer) {
-    const proxiedVidcloudUrl = `${PROXY_BASE}/vidcloud-embed?batchId=${encodeURIComponent(batchId)}&subjectId=${encodeURIComponent(subjectId)}&childId=${encodeURIComponent(childId)}`;
+    const proxiedEmbedUrl = `${PROXY_BASE}/aryavidya-embed?batchId=${encodeURIComponent(batchId)}&subjectId=${encodeURIComponent(subjectId)}&childId=${encodeURIComponent(childId)}${title ? `&title=${encodeURIComponent(title)}` : ""}${poster ? `&poster=${encodeURIComponent(poster)}` : ""}`;
 
     return (
       <div className="relative w-full h-full bg-black flex flex-col">
@@ -2688,8 +2647,8 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
           </div>
         </div>
         <iframe
-          key="vidcloud"
-          src={proxiedVidcloudUrl}
+          key="aryavidya-embed"
+          src={proxiedEmbedUrl}
           className="w-full flex-1 border-0"
           allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
           allowFullScreen
@@ -2740,7 +2699,6 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
   const controlsHidden = playing && !showControls && !menuOpen && !showSettings;
   const shellClasses = [
     "custom-vp-shell",
-    snakePhase === "active" ? "entry-game-active" : "",
     controlsHidden ? "controls-hidden" : "",
     playerLocked ? "player-locked" : "",
     lockIdle ? "lock-idle" : "",
@@ -2775,30 +2733,35 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
 
       <div className="vp-brightness-layer" style={{ opacity: 1 - brightness }} />
 
-      {/* Fullscreen Snake Entry Game */}
-      <SnakeEntryOverlay phase={snakePhase} dotsText={dotsText} />
-
-      {/* Center Dotted Circle Disturbance Loader (mid-playback / seek delay only) */}
-      <div className={`vp-loader-overlay ${disturbState && snakePhase === "hidden" ? "active" : ""}`}>
+      {/* Smooth Circular Ring Spinner (until first frame renders + mid-playback seek delay) */}
+      <div className={`vp-loader-overlay ${(status === "loading" || status === "decrypting" || Boolean(disturbState) || (status === "ready" && !hasFirstFrame)) ? "active" : ""}`}>
         <div className="vp-loader-center">
-          <div className="vp-dots-circle" aria-hidden="true">
-            <span style={{ ["--i" as any]: 0 }} />
-            <span style={{ ["--i" as any]: 1 }} />
-            <span style={{ ["--i" as any]: 2 }} />
-            <span style={{ ["--i" as any]: 3 }} />
-            <span style={{ ["--i" as any]: 4 }} />
-            <span style={{ ["--i" as any]: 5 }} />
-            <span style={{ ["--i" as any]: 6 }} />
-            <span style={{ ["--i" as any]: 7 }} />
-            <span style={{ ["--i" as any]: 8 }} />
-            <span style={{ ["--i" as any]: 9 }} />
-          </div>
+          <div className="vp-ring-spinner" aria-hidden="true" />
           <div className="vp-loader-label">
-            {disturbState || "Loading Lectutes"}
-            <span className="vp-anim-dots">{dotsText}</span>
+            {disturbState || (status === "decrypting" ? "Decrypting Video" : "Loading Video...")}
           </div>
         </div>
       </div>
+
+      {/* Tap to Unmute pill when browser forced muted autoplay */}
+      {autoMuted && muted && status === "ready" && hasFirstFrame && (
+        <button
+          type="button"
+          onPointerDown={(e) => { e.stopPropagation(); cancelPendingTap(); endHold2x(); }}
+          onClick={(e) => {
+            e.stopPropagation();
+            if (videoRef.current) {
+              videoRef.current.muted = false;
+              setMuted(false);
+              setAutoMuted(false);
+              if (videoRef.current.paused) videoRef.current.play().catch(() => {});
+            }
+          }}
+          className="absolute top-16 left-1/2 -translate-x-1/2 z-30 px-4 py-1.5 rounded-full bg-indigo-600/95 hover:bg-indigo-500 text-white text-xs font-semibold shadow-lg border border-white/20 backdrop-blur-sm cursor-pointer"
+        >
+          Tap to Unmute
+        </button>
+      )}
 
       {/* Side Screen Lock Button */}
       <button
@@ -2874,74 +2837,31 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
 
       {/* Error Recovery Overlay */}
       {status === "error" && (
-        <div className="vp-error-overlay absolute inset-0 flex flex-col items-center justify-center gap-4 px-6 text-center z-40 overflow-y-auto py-8" style={{ background: "rgba(10,12,20,.95)", touchAction: "pan-y" }}>
-          <div className="w-12 h-12 rounded-2xl bg-amber-500/10 border border-amber-500/20 flex items-center justify-center text-amber-400 text-2xl shadow-lg">
+        <div className="vp-error-overlay absolute inset-0 flex flex-col items-center justify-center gap-4 px-6 text-center z-40" style={{ background: "rgba(10,12,20,.95)" }}>
+          <div className="w-12 h-12 rounded-2xl bg-white/5 border border-white/10 flex items-center justify-center text-amber-400 text-xl shadow-lg">
             ⚠️
           </div>
 
-          <div className="max-w-[420px] space-y-1.5">
-            <h3 className="text-white text-base font-semibold">
-              {error.includes("1001") || error.includes("403") ? "CloudFront Protected Lecture" : "Playback Interrupted"}
-            </h3>
-            <p className="text-xs text-white/60 leading-relaxed">
-              {error.includes("1001") || error.includes("403")
-                ? "This lecture requires stream authentication because Physics Wallah uses private AWS CloudFront signatures."
-                : error}
-            </p>
-          </div>
+          <p className="max-w-[360px] text-white text-sm sm:text-base font-semibold leading-snug">
+            sorry Freinds,Videos currently unavailable
+          </p>
 
-          <div className="flex flex-wrap items-center justify-center gap-3 mt-1">
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                const saved = readSavedResumeTime(childId);
-                if (saved > 1) pendingResumeTimeRef.current = saved;
-                drmCache.delete(`${batchId}:${subjectId}:${childId}`);
-                forceNextRefreshRef.current = true;
-                recoveryAttemptsRef.current = 0;
-                setAttempt((a) => a + 1);
-              }}
-              className="flex items-center gap-2 px-5 py-2.5 rounded-xl text-white text-xs font-semibold bg-violet-600 hover:bg-violet-500 transition-colors shadow-lg shadow-violet-600/30"
-            >
-              <RefreshCw className="w-3.5 h-3.5" />
-              Retry Stream
-            </button>
-
-            <button
-              onClick={(e) => { e.stopPropagation(); setUseEmbedPlayer(true); }}
-              className="flex items-center gap-2 px-4 py-2.5 rounded-xl text-white/80 hover:text-white text-xs font-medium bg-white/10 hover:bg-white/15 transition-colors border border-white/10"
-            >
-              <Tv className="w-3.5 h-3.5" />
-              Try Backup Player
-            </button>
-          </div>
-
-          <form onSubmit={handleSaveCustomStream} className="w-full max-w-[400px] mt-2 p-4 rounded-2xl bg-white/[0.04] border border-white/10 text-left">
-            <div className="text-[11px] font-medium text-white/70 mb-2 flex items-center justify-between">
-              <span>Have a stream link, token, or Telegram bot link?</span>
-              <span className="text-[10px] text-indigo-400 font-mono">Auto-Resolves</span>
-            </div>
-            <div className="flex gap-2">
-              <input
-                type="text"
-                value={customLinkInput}
-                onChange={(e) => setCustomLinkInput(e.target.value)}
-                placeholder="Paste mediaToken, stream URL, or Telegram link..."
-                className="flex-1 bg-black/60 border border-white/15 rounded-xl px-3 py-1.5 text-xs text-white placeholder-white/30 outline-none focus:border-indigo-500 transition-colors font-mono"
-              />
-              <button
-                type="submit"
-                disabled={isSavingCustomLink || !customLinkInput.trim()}
-                className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-emerald-600 hover:bg-emerald-500 disabled:opacity-50 text-white transition-colors flex items-center gap-1.5 shrink-0 shadow-lg shadow-emerald-600/20"
-              >
-                {isSavingCustomLink ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Play className="w-3 h-3 fill-white" />}
-                Play
-              </button>
-            </div>
-            {customLinkError && (
-              <p className="text-[11px] text-red-400 mt-2 font-medium">{customLinkError}</p>
-            )}
-          </form>
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              const saved = readSavedResumeTime(childId);
+              if (saved > 1) pendingResumeTimeRef.current = saved;
+              drmCache.delete(`${batchId}:${subjectId}:${childId}`);
+              forceNextRefreshRef.current = true;
+              recoveryAttemptsRef.current = 0;
+              setAttempt((a) => a + 1);
+            }}
+            className="flex items-center gap-2 px-5 py-2.5 rounded-xl text-white text-xs font-semibold bg-violet-600 hover:bg-violet-500 transition-colors shadow-lg shadow-violet-600/30 cursor-pointer"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Retry
+          </button>
         </div>
       )}
 
@@ -3305,17 +3225,18 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
             <div className="vp-divider" />
             <div className="max-h-[220px] overflow-y-auto no-scrollbar">
               {attachments?.map((att, i) => (
-                <a
+                <button
                   key={i}
-                  href={att.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="vp-menu-item"
-                  onClick={() => closeMenus()}
+                  type="button"
+                  className="vp-menu-item w-full text-left"
+                  onClick={() => {
+                    closeMenus();
+                    setActiveAttachmentPdf(att);
+                  }}
                 >
                   <span className="truncate">{att.name}</span>
                   <span style={{ fontSize: 11, opacity: 0.8 }}>↗</span>
-                </a>
+                </button>
               ))}
             </div>
           </div>
@@ -3370,6 +3291,13 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
 
       {/* Player Toast */}
       <div className={`vp-toast ${vpToastVisible ? "show" : ""}`}>{vpToastMsg}</div>
+
+      <PdfViewerModal
+        open={Boolean(activeAttachmentPdf)}
+        url={activeAttachmentPdf?.url || null}
+        title={activeAttachmentPdf?.name || "Lecture Attachment"}
+        onClose={() => setActiveAttachmentPdf(null)}
+      />
     </div>
   );
 });

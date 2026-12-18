@@ -1,6 +1,6 @@
 import { useEffect, useState, useRef } from "react";
 import { DrmPlayer, DrmPlayerRef } from "@/components/DrmPlayer";
-import { useScheduleDetails, getPdfUrl, useSlides } from "@/hooks/usePWApi";
+import { useScheduleDetails, getPdfUrl, isValidPdfUrl, resolvePdfUrl, useSlides } from "@/hooks/usePWApi";
 import { addStudyXp } from "@/hooks/useStudyXp";
 import { X } from "lucide-react";
 
@@ -14,6 +14,7 @@ export default function Watch() {
     backUrl: "",
   });
   const [showSlides, setShowSlides] = useState(false);
+  const [resolvedAttUrls, setResolvedAttUrls] = useState<Record<string, string>>({});
   const playerRef = useRef<DrmPlayerRef>(null);
 
   useEffect(() => {
@@ -79,13 +80,45 @@ export default function Watch() {
   }, [params.videoId]);
 
   const hwList = schedData?.homeworkIds ?? [];
+  useEffect(() => {
+    if (!params.batchId || !params.videoId || hwList.length === 0) return;
+    let cancelled = false;
+    (async () => {
+      for (const hw of hwList) {
+        for (const att of hw.attachmentIds ?? []) {
+          if (getPdfUrl(att)) continue;
+          const keyId = att._id || hw._id;
+          if (!keyId) continue;
+          const resolved = await resolvePdfUrl(
+            params.batchId,
+            resolvedSubjectId,
+            params.videoId,
+            hw._id,
+            att._id,
+          );
+          if (!cancelled && resolved && isValidPdfUrl(resolved)) {
+            setResolvedAttUrls((prev) => ({ ...prev, [keyId]: resolved }));
+          }
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [params.batchId, params.videoId, resolvedSubjectId, hwList]);
+
   const attachments = hwList.flatMap((hw) =>
     (hw.attachmentIds ?? [])
-      .map((att) => ({
-        name: att.name || hw.topic || "Attachment",
-        url: getPdfUrl(att),
-      }))
-      .filter((a) => !!a.url && (a.url.includes(".pdf") || a.url.includes(".doc") || a.url.startsWith("http")))
+      .map((att) => {
+        const direct = getPdfUrl(att);
+        const keyId = att._id || hw._id || "";
+        const finalUrl = direct || (keyId ? resolvedAttUrls[keyId] || "" : "");
+        return {
+          name: att.name || hw.topic || "Attachment",
+          url: finalUrl,
+        };
+      })
+      .filter((a) => isValidPdfUrl(a.url))
   );
 
   const slides = slidesData?.data?.slides ?? [];

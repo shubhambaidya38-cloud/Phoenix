@@ -52,6 +52,7 @@ export default defineConfig(({ mode }) => ({
       "class-variance-authority",
       "hls.js",
       "shaka-player",
+      "pdfjs-dist",
       "jszip",
       "katex/contrib/auto-render",
       "disable-devtool",

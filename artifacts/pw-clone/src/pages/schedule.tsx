@@ -5,6 +5,8 @@ import { Layout } from "@/components/layout";
 import { useTodaysSchedule, getScheduleItemKind, getPdfUrl, resolvePdfUrl, type ScheduleItem } from "@/hooks/usePWApi";
 import { useEnrolledBatches } from "@/hooks/useEnrolledBatches";
 import { useVerifiedAccess } from "@/hooks/useAdmin";
+import { PdfViewerModal } from "@/components/PdfViewerModal";
+import { useToast } from "@/hooks/use-toast";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Button } from "@/components/ui/button";
 import {
@@ -77,6 +79,8 @@ interface ScheduleCardProps { item: ScheduleItem; batchName: string; now: number
 
 function ScheduleCard({ item, batchName, now: _now }: ScheduleCardProps) {
   const { ensureAccessOrRedirect } = useVerifiedAccess();
+  const { toast } = useToast();
+  const [activePdf, setActivePdf] = useState<{ url: string; title: string } | null>(null);
   const status      = getLectureStatus(item);
   const kind        = getScheduleItemKind(item);
   const isVideo     = kind === "video";
@@ -111,21 +115,26 @@ function ScheduleCard({ item, batchName, now: _now }: ScheduleCardProps) {
   const handleMaterialOpen = async (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!ensureAccessOrRedirect()) return;
-    if (item.data.attachmentIds && item.data.attachmentIds.length > 0) {
-      const pdfUrl = getPdfUrl(item.data.attachmentIds[0]);
-      if (pdfUrl) { window.open(pdfUrl, "_blank", "noopener,noreferrer"); return; }
+    const firstAtt = item.data.attachmentIds?.[0];
+    if (firstAtt) {
+      const pdfUrl = getPdfUrl(firstAtt);
+      if (pdfUrl) {
+        setActivePdf({ url: pdfUrl, title: firstAtt.name || topic });
+        return;
+      }
     }
-    const newTab = window.open("", "_blank");
-    if (newTab) newTab.opener = null;
     try {
-      const resolved = await resolvePdfUrl(batchId, subjectId, scheduleId);
+      const resolved = await resolvePdfUrl(batchId, subjectId, scheduleId, undefined, firstAtt?._id);
       if (resolved) {
-        if (newTab) newTab.location.href = resolved;
-        else window.open(resolved, "_blank", "noopener,noreferrer");
+        setActivePdf({ url: resolved, title: firstAtt?.name || topic });
         return;
       }
     } catch {}
-    if (newTab) newTab.close();
+    toast({
+      title: "Document Not Found",
+      description: "This DPP or material PDF is not available yet.",
+      variant: "destructive",
+    });
   };
 
   const cardBorder =
@@ -236,6 +245,12 @@ function ScheduleCard({ item, batchName, now: _now }: ScheduleCardProps) {
           </div>
         </div>
       </motion.div>
+      <PdfViewerModal
+        open={Boolean(activePdf)}
+        url={activePdf?.url || null}
+        title={activePdf?.title}
+        onClose={() => setActivePdf(null)}
+      />
     </>
   );
 }

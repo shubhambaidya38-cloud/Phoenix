@@ -71,6 +71,37 @@ export interface ResolvedPdf {
   type?: string;
 }
 
+export function normalizePdfEntry(entry: ResolvedPdf): ResolvedPdf {
+  const rawKey = typeof entry.key === "string" ? entry.key.trim() : "";
+  const rawFull = typeof entry.fullUrl === "string" ? entry.fullUrl.trim() : "";
+  const rawBase = typeof entry.baseUrl === "string" && entry.baseUrl.trim()
+    ? entry.baseUrl.trim()
+    : "https://static.pw.live/";
+
+  const candidate = rawFull || (rawKey.startsWith("http") ? rawKey : `${rawBase.replace(/\/+$/, "")}/${rawKey.replace(/^\/+/, "")}`);
+  const mediaMatch = candidate.match(/(?:^|\/)api\/media\/[^/]+\/(.+)$/i) || rawKey.match(/(?:^|\/)api\/media\/[^/]+\/(.+)$/i);
+  if (mediaMatch && mediaMatch[1]) {
+    const cleanPwKey = mediaMatch[1].replace(/^\/+/, "");
+    return {
+      ...entry,
+      baseUrl: "https://static.pw.live/",
+      key: cleanPwKey,
+      fullUrl: `https://static.pw.live/${cleanPwKey}`,
+    };
+  }
+
+  const cleanKey = rawKey.replace(/^\/+/, "");
+  const fullUrl = cleanKey.startsWith("http")
+    ? cleanKey
+    : `${rawBase.replace(/\/+$/, "")}/${cleanKey}`;
+  return {
+    ...entry,
+    baseUrl: rawBase,
+    key: cleanKey || rawKey,
+    fullUrl,
+  };
+}
+
 const memoryCache = new Map<string, ResolvedPdf>();
 
 // Cache file setup (use writable /tmp directory on Vercel serverless)
@@ -117,7 +148,7 @@ function loadCache() {
     if (seedCacheJson && typeof seedCacheJson === "object") {
       for (const [k, v] of Object.entries(seedCacheJson)) {
         if (v && (v as any).key) {
-          memoryCache.set(k, v as ResolvedPdf);
+          memoryCache.set(k, normalizePdfEntry(v as ResolvedPdf));
         }
       }
     }
@@ -131,7 +162,9 @@ function loadCache() {
       const raw = fs.readFileSync(CACHE_FILE, "utf-8");
       const obj = JSON.parse(raw);
       for (const [k, v] of Object.entries(obj)) {
-        memoryCache.set(k, v as ResolvedPdf);
+        if (v && typeof v === "object") {
+          memoryCache.set(k, normalizePdfEntry(v as ResolvedPdf));
+        }
       }
     }
   } catch (err) {
@@ -267,23 +300,10 @@ async function resolveViaCdp(
   homeworkId?: string
 ): Promise<ResolvedPdf | null> {
   try {
-    const listRes = await fetch("http://127.0.0.1:9222/json", { signal: AbortSignal.timeout(1000) });
+    const listRes = await fetch("http://127.0.0.1:9222/json", { signal: AbortSignal.timeout(250) });
     if (!listRes.ok) return null;
     const tabs = (await listRes.json()) as any[];
-    let page = tabs.find((t: any) => t.type === "page" && t.url && t.url.includes("pwthor"));
-
-    if (!page) {
-      // Auto-launch pwthor tab if missing
-      try {
-        const newTabRes = await fetch("http://127.0.0.1:9222/json/new?https://pwthor.live", { method: "PUT" });
-        if (newTabRes.ok) {
-          page = await newTabRes.json();
-          await new Promise((r) => setTimeout(r, 1200));
-        }
-      } catch {
-        // ignore
-      }
-    }
+    const page = tabs.find((t: any) => t.type === "page" && t.url && t.url.includes("pwthor"));
 
     if (!page || !page.webSocketDebuggerUrl) return null;
 
@@ -361,7 +381,8 @@ async function resolveViaCdp(
 function extractAttachmentFromSchedule(
   sched: any,
   pdfId: string,
-  homeworkId?: string
+  homeworkId?: string,
+  attachmentId?: string
 ): ResolvedPdf | null {
   if (!sched) return null;
 
@@ -370,18 +391,28 @@ function extractAttachmentFromSchedule(
     ...(Array.isArray(sched.dpp?.homeworkIds) ? sched.dpp.homeworkIds : []),
   ];
 
+  const isValidPdfUrl = (u: string): boolean => {
+    try {
+      const p = new URL(u);
+      return Boolean(p.pathname && p.pathname !== "/");
+    } catch {
+      return false;
+    }
+  };
+
   const toResolved = (att: any, fallbackName?: string, fallbackId?: string): ResolvedPdf | null => {
     const rawKey = typeof att?.key === "string" ? att.key.trim() : "";
     const rawUrl = typeof att?.url === "string" ? att.url.trim() : "";
-    if (!rawKey && !/^https?:\/\//i.test(rawUrl)) return null;
+    if ((!rawKey || rawKey === "undefined" || rawKey === "null") && !/^https?:\/\//i.test(rawUrl)) return null;
 
     const baseUrl = att?.baseUrl || "https://static.pw.live/";
-    const key = rawKey || rawUrl;
-    const fullUrl = rawKey
+    const key = rawKey && rawKey !== "undefined" && rawKey !== "null" ? rawKey : rawUrl;
+    const fullUrl = rawKey && rawKey !== "undefined" && rawKey !== "null"
       ? rawKey.startsWith("http")
         ? rawKey
         : baseUrl + rawKey
       : rawUrl;
+    if (!isValidPdfUrl(fullUrl)) return null;
 
     return {
       _id: att?._id || fallbackId || pdfId,
@@ -401,6 +432,9 @@ function extractAttachmentFromSchedule(
     for (const att of atts) {
       const candidate = toResolved(att, hw?.topic, hw?._id);
       if (!candidate) continue;
+      if (attachmentId && att?._id === attachmentId) {
+        return candidate;
+      }
       if (homeworkId && (hw?._id === homeworkId || att?._id === homeworkId)) {
         return candidate;
       }
@@ -414,6 +448,9 @@ function extractAttachmentFromSchedule(
   for (const att of directAtts) {
     const candidate = toResolved(att, sched?.topic, sched?._id);
     if (!candidate) continue;
+    if (attachmentId && att?._id === attachmentId) {
+      return candidate;
+    }
     if (homeworkId && att?._id === homeworkId) {
       return candidate;
     }
@@ -432,7 +469,8 @@ async function resolveViaScheduleDetails(
   batchId: string,
   subjectId: string,
   pdfId: string,
-  homeworkId?: string
+  homeworkId?: string,
+  attachmentId?: string
 ): Promise<ResolvedPdf | null> {
   if (!batchId || !pdfId) return null;
 
@@ -442,7 +480,7 @@ async function resolveViaScheduleDetails(
   if (SUBJECT_ID_TO_SLUG[subjectId] && !candidateSubjects.includes(SUBJECT_ID_TO_SLUG[subjectId])) {
     candidateSubjects.push(SUBJECT_ID_TO_SLUG[subjectId]);
   }
-  if (candidateSubjects.length === 0) return null;
+  if (candidateSubjects.length === 0) candidateSubjects.push("any");
 
   for (const subj of candidateSubjects) {
     try {
@@ -450,15 +488,15 @@ async function resolveViaScheduleDetails(
       const res = await fetch(url, {
         headers: {
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-          "client-id": "5eb393ee95fab7468a79d189",
-          "client-type": "WEB",
-          "client-version": "2.2.7",
+          "Origin": "https://pwx.pages.dev",
+          "Referer": "https://pwx.pages.dev/",
+          "Accept": "application/json, text/plain, */*",
         },
-        signal: AbortSignal.timeout(8000),
+        signal: AbortSignal.timeout(4500),
       });
       if (!res.ok) continue;
       const json = (await res.json()) as any;
-      const resolved = extractAttachmentFromSchedule(json?.data, pdfId, homeworkId);
+      const resolved = extractAttachmentFromSchedule(json?.data, pdfId, homeworkId, attachmentId);
       if (resolved) return resolved;
     } catch {
       // try next candidate
@@ -518,7 +556,10 @@ async function resolveViaStudyForAll(
       const d = json?.data;
       if (d && d.key) {
         const baseUrl = d.baseUrl || "https://static.pw.live/";
-        const fullUrl = d.key.startsWith("http") ? d.key : baseUrl + d.key;
+        const cleanKey = String(d.key).replace(/^\/+/, "");
+        const fullUrl = d.key.startsWith("http")
+          ? d.key
+          : `${baseUrl.replace(/\/+$/, "")}/${cleanKey}`;
         return {
           _id: d._id || attachmentId || homeworkId || pdfId,
           baseUrl,
@@ -556,8 +597,11 @@ async function resolveViaPwMarco(
 
     if (typeof d.key === "string" && d.key.trim()) {
       const baseUrl = d.baseUrl || "https://static.pw.live/";
-      const fullUrl = d.key.startsWith("http") ? d.key : `${baseUrl}${d.key}`;
-      return {
+      const cleanKey = d.key.trim().replace(/^\/+/, "");
+      const fullUrl = d.key.startsWith("http")
+        ? d.key
+        : `${baseUrl.replace(/\/+$/, "")}/${cleanKey}`;
+      return normalizePdfEntry({
         _id: d._id || attachmentId || pdfId,
         baseUrl,
         key: d.key,
@@ -565,7 +609,7 @@ async function resolveViaPwMarco(
         status: d.status || "Active",
         type: d.type || "ADMIN",
         fullUrl,
-      };
+      });
     }
 
     if (typeof d.url === "string" && d.url.trim()) {
@@ -573,7 +617,7 @@ async function resolveViaPwMarco(
       const fullUrl = d.url.startsWith("http")
         ? d.url
         : `${base}${d.url.startsWith("/") ? "" : "/"}${d.url}`;
-      return {
+      return normalizePdfEntry({
         _id: d._id || attachmentId || pdfId,
         baseUrl: `${base}/`,
         key: d.url.replace(/^\/+/, ""),
@@ -581,7 +625,7 @@ async function resolveViaPwMarco(
         status: d.status || "Active",
         type: d.type || "ADMIN",
         fullUrl,
-      };
+      });
     }
   } catch {
     // ignore
@@ -592,11 +636,8 @@ async function resolveViaPwMarco(
 /**
  * Master PDF key resolver:
  * 1. Checks memory & persistent disk cache
- * 2. Checks pwMarco GetPdf (fast active live source)
- * 3. Checks studyforall-pw.ai.studio/api/GetPdf
- * 4. Checks direct upstream schedule-details (fallback for Notes & DPPs)
- * 5. Checks local Chrome CDP bridge (if available)
- * 6. Checks pwthor HTTP API as legacy fallback
+ * 2. Checks direct upstream schedule-details and pwMarco GetPdf in parallel
+ * 3. Checks studyforall /api/GetPdf fallback
  */
 export async function resolvePdfKey(
   batchId: string,
@@ -609,19 +650,20 @@ export async function resolvePdfKey(
 
   // 1. Memory / persistent cache lookup
   if (memoryCache.has(cacheKey)) {
-    return memoryCache.get(cacheKey)!;
+    return normalizePdfEntry(memoryCache.get(cacheKey)!);
   }
   if (attachmentId && memoryCache.has(attachmentId)) {
-    return memoryCache.get(attachmentId)!;
+    return normalizePdfEntry(memoryCache.get(attachmentId)!);
   }
   if (homeworkId && memoryCache.has(homeworkId)) {
-    return memoryCache.get(homeworkId)!;
+    return normalizePdfEntry(memoryCache.get(homeworkId)!);
   }
   if (pdfId && memoryCache.has(pdfId)) {
-    return memoryCache.get(pdfId)!;
+    return normalizePdfEntry(memoryCache.get(pdfId)!);
   }
 
-  const cacheAndReturn = (resolved: ResolvedPdf): ResolvedPdf => {
+  const cacheAndReturn = (rawResolved: ResolvedPdf): ResolvedPdf => {
+    const resolved = normalizePdfEntry(rawResolved);
     memoryCache.set(cacheKey, resolved);
     if (pdfId) memoryCache.set(pdfId, resolved);
     if (homeworkId) memoryCache.set(homeworkId, resolved);
@@ -630,34 +672,54 @@ export async function resolvePdfKey(
     return resolved;
   };
 
-  // 2. pwMarco GetPdf + studyforall-pw.ai.studio in parallel
-  const [marcoResolved, studyForAllResolved] = await Promise.all([
+  const pickFirstValid = async (
+    tasks: Array<Promise<ResolvedPdf | null>>,
+  ): Promise<ResolvedPdf | null> => {
+    return new Promise((resolve) => {
+      let remaining = tasks.length;
+      if (remaining === 0) {
+        resolve(null);
+        return;
+      }
+      let settled = false;
+      for (const task of tasks) {
+        task
+          .then((val) => {
+            if (!settled && val && (val.key || val.fullUrl)) {
+              settled = true;
+              resolve(val);
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            remaining -= 1;
+            if (!settled && remaining <= 0) {
+              resolve(null);
+            }
+          });
+      }
+    });
+  };
+
+  // 2. Direct upstream schedule-details vs pwMarco GetPdf (returns immediately on first hit)
+  const primaryResolved = await pickFirstValid([
+    resolveViaScheduleDetails(batchId, subjectId, pdfId, homeworkId, attachmentId),
     resolveViaPwMarco(batchId, subjectId, pdfId, attachmentId),
-    resolveViaStudyForAll(batchId, subjectId, pdfId, homeworkId, attachmentId),
   ]);
-  if (studyForAllResolved && studyForAllResolved.key) {
-    return cacheAndReturn(studyForAllResolved);
-  }
-  if (marcoResolved && (marcoResolved.key || marcoResolved.fullUrl)) {
-    return cacheAndReturn(marcoResolved);
+  if (primaryResolved) {
+    return cacheAndReturn(primaryResolved);
   }
 
-  // 3. Direct upstream schedule-details check (handles Notes, DPPs, and direct attachments)
-  const directResolved = await resolveViaScheduleDetails(batchId, subjectId, pdfId, homeworkId);
-  if (directResolved && directResolved.key) {
-    return cacheAndReturn(directResolved);
-  }
-
-  // 4. Live Chrome DevTools Protocol resolver (local fallback)
-  const cdpResolved = await resolveViaCdp(batchId, subjectId, pdfId, homeworkId);
-  if (cdpResolved && cdpResolved.key) {
-    return cacheAndReturn(cdpResolved);
-  }
-
-  // 5. Legacy pwthor HTTP API fallback
-  const httpResolved = await resolveViaPwThorHttp(batchId, subjectId, pdfId, homeworkId);
-  if (httpResolved && httpResolved.key) {
-    return cacheAndReturn(httpResolved);
+  // 3. Secondary fallback (studyforall GetPdf)
+  const secondaryResolved = await resolveViaStudyForAll(
+    batchId,
+    subjectId,
+    pdfId,
+    homeworkId,
+    attachmentId,
+  );
+  if (secondaryResolved) {
+    return cacheAndReturn(secondaryResolved);
   }
 
   return null;

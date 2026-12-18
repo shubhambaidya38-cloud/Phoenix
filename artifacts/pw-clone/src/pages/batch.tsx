@@ -18,6 +18,8 @@ import {
 import { AlertCircle, ArrowRight, BookOpen, PlayCircle, Check, Share2, X, CheckCircle2, CalendarDays, Radio, Clock, RefreshCw, FileText, Dumbbell, Zap, FlaskConical, Calculator, Dna, BookText, ChevronLeft, ChevronRight, ClipboardList, Trophy, Timer, HelpCircle, Target } from "lucide-react";
 import { ogUrl } from "@/lib/apiUrl";
 import { useVerifiedAccess } from "@/hooks/useAdmin";
+import { PdfViewerModal } from "@/components/PdfViewerModal";
+import { useToast } from "@/hooks/use-toast";
 
 // ── helpers ────────────────────────────────────────────────────────────────
 function getLectureStatus(item: ScheduleItem): "live" | "upcoming" | "completed" {
@@ -81,6 +83,8 @@ const KIND_META: Record<string, { label: string; icon: React.ReactNode; color: s
 // ── Schedule card (PW-style) ──────────────────────────────────────────────────
 function LiveScheduleCard({ item }: { item: ScheduleItem }) {
   const { ensureAccessOrRedirect } = useVerifiedAccess();
+  const { toast } = useToast();
+  const [activePdf, setActivePdf] = useState<{ url: string; title: string } | null>(null);
   const status    = getLectureStatus(item);
   const kind      = getScheduleItemKind(item);
   const isVideo   = kind === "video";
@@ -131,21 +135,26 @@ function LiveScheduleCard({ item }: { item: ScheduleItem }) {
   const handleMaterialOpen = async (e: React.MouseEvent) => {
     e.stopPropagation();
     if (!ensureAccessOrRedirect()) return;
-    if (item.data.attachmentIds && item.data.attachmentIds.length > 0) {
-      const pdfUrl = getPdfUrl(item.data.attachmentIds[0]);
-      if (pdfUrl) { window.open(pdfUrl, "_blank", "noopener,noreferrer"); return; }
+    const firstAtt = item.data.attachmentIds?.[0];
+    if (firstAtt) {
+      const pdfUrl = getPdfUrl(firstAtt);
+      if (pdfUrl) {
+        setActivePdf({ url: pdfUrl, title: firstAtt.name || topic });
+        return;
+      }
     }
-    const newTab = window.open("", "_blank");
-    if (newTab) newTab.opener = null;
     try {
-      const resolved = await resolvePdfUrl(batchId, subjectId, scheduleId);
+      const resolved = await resolvePdfUrl(batchId, subjectId, scheduleId, undefined, firstAtt?._id);
       if (resolved) {
-        if (newTab) newTab.location.href = resolved;
-        else window.open(resolved, "_blank", "noopener,noreferrer");
+        setActivePdf({ url: resolved, title: firstAtt?.name || topic });
         return;
       }
     } catch {}
-    if (newTab) newTab.close();
+    toast({
+      title: "Document Not Found",
+      description: "This DPP or material PDF is not available yet.",
+      variant: "destructive",
+    });
   };
 
   const cardBorder =
@@ -252,6 +261,12 @@ function LiveScheduleCard({ item }: { item: ScheduleItem }) {
           </div>
         </div>
       </motion.div>
+      <PdfViewerModal
+        open={Boolean(activePdf)}
+        url={activePdf?.url || null}
+        title={activePdf?.title}
+        onClose={() => setActivePdf(null)}
+      />
     </>
   );
 }
@@ -410,7 +425,7 @@ function getDifficultyColor(level?: string) {
   return "text-red-400";
 }
 
-function TestCard({ test, batchId }: { test: Test; batchId: string }) {
+function TestCard({ test, batchId, cohortId = "" }: { test: Test; batchId: string; cohortId?: string }) {
   const { ensureAccessOrRedirect } = useVerifiedAccess();
   const [, setLocation] = useLocation();
   const status = getTestStatusMeta(test.testActivityStatus, test.tag1);
@@ -427,6 +442,7 @@ function TestCard({ test, batchId }: { test: Test; batchId: string }) {
   const handleStart = () => {
     if (!ensureAccessOrRedirect()) return;
     const tag = test.attempts > 0 ? "Reattempt" : "Start";
+    const mappingId = String((test as any).batchTestMappingId || (test as any).mappingId || "");
     const params = new URLSearchParams({
       batchId,
       testId: test._id,
@@ -435,6 +451,8 @@ function TestCard({ test, batchId }: { test: Test; batchId: string }) {
       title: test.name || "Mock Test",
       duration: String(test.maxDuration || 180),
     });
+    if (cohortId) params.set("cohortId", cohortId);
+    if (mappingId) params.set("mappingId", mappingId);
     setLocation(`/test?${params.toString()}`);
   };
 
@@ -580,7 +598,7 @@ function TestCard({ test, batchId }: { test: Test; batchId: string }) {
   );
 }
 
-function TestsSection({ batchId }: { batchId: string }) {
+function TestsSection({ batchId, cohortId = "" }: { batchId: string; cohortId?: string }) {
   const { data, isLoading, isError, refetch } = useBatchTests(batchId);
   const [filter, setFilter] = useState<"all" | "available" | "attempted" | "missed">("all");
 
@@ -670,6 +688,7 @@ function TestsSection({ batchId }: { batchId: string }) {
                   <TestCard
                     test={test}
                     batchId={batchId}
+                    cohortId={cohortId}
                   />
                 </motion.div>
               ))}
@@ -867,7 +886,7 @@ export default function Batch() {
 
       {/* Tests section */}
       {activeTab === "tests" && (
-        <TestsSection batchId={batchId!} />
+        <TestsSection batchId={batchId!} cohortId={(batchDetails as any)?.cohortId || ""} />
       )}
 
       {/* Subjects section */}

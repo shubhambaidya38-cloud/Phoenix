@@ -144,6 +144,9 @@ export interface TestRunnerProps {
   batchId: string;
   testId: string;
   scheduleId?: string;
+  subjectId?: string;
+  cohortId?: string;
+  mappingId?: string;
   testSource?: string;
   initialTag?: string;
   title?: string;
@@ -290,6 +293,9 @@ export function TestRunner({
   batchId,
   testId,
   scheduleId = "",
+  subjectId = "",
+  cohortId = "",
+  mappingId = "",
   testSource = "BATCH_TEST_SERIES",
   initialTag = "Start",
   title,
@@ -364,6 +370,9 @@ export function TestRunner({
           type: initialTag || "Start",
         });
         if (scheduleId) qs.set("scheduleId", scheduleId);
+        if (subjectId) qs.set("subjectId", subjectId);
+        if (cohortId) qs.set("cohortId", cohortId);
+        if (mappingId) qs.set("mappingId", mappingId);
         if (forceRefresh) qs.set("forceRefresh", "1");
 
         const res = await fetch(apiUrl(`/test-start?${qs.toString()}`));
@@ -418,7 +427,7 @@ export function TestRunner({
         setLoading(false);
       }
     },
-    [batchId, testId, scheduleId, testSource, initialTag, durationMinutes, isQuiz],
+    [batchId, testId, scheduleId, subjectId, cohortId, mappingId, testSource, initialTag, durationMinutes, isQuiz],
   );
 
   useEffect(() => {
@@ -451,7 +460,10 @@ export function TestRunner({
         body: JSON.stringify({
           batchId,
           testId,
-          mappingId: paper.testStudentMapping?._id || "",
+          scheduleId: scheduleId || undefined,
+          subjectId: subjectId || undefined,
+          cohortId: cohortId || undefined,
+          mappingId: paper.testStudentMapping?._id || mappingId || "",
         }),
       });
       const json = await res.json().catch(() => null);
@@ -464,7 +476,7 @@ export function TestRunner({
       setSubmitting(false);
       setSubmitted(true);
     }
-  }, [submitting, submitted, paper, batchId, testId]);
+  }, [submitting, submitted, paper, batchId, testId, scheduleId, subjectId, cohortId, mappingId]);
 
   // Countdown tick
   useEffect(() => {
@@ -732,6 +744,7 @@ export function TestRunner({
     const details = errorState?.details;
     const instructions = errorState?.instructions;
     const isLocked = errorState?.code === "NOT_PURCHASED";
+    const isUpstream502 = errorState?.code === "UPSTREAM_502";
     const syllabusHtml = instructions?.syllabus?.[lang] || instructions?.syllabus?.en || "";
     const instrHtml =
       instructions?.multiGeneralInstructions?.[lang] ||
@@ -766,9 +779,11 @@ export function TestRunner({
                   {details?.name || testTitle}
                 </h1>
                 <p className="text-sm text-muted-foreground leading-relaxed">
-                  {isLocked
-                    ? "This paid batch test is currently not enrolled on the active PW test server. Free tests and tests in enrolled batches open directly here."
-                    : errorState?.message || "This test could not be opened right now."}
+                  {isUpstream502
+                    ? "The PW test server is temporarily unavailable (502). Please click Try Again in a few seconds."
+                    : isLocked
+                      ? errorState?.message || "This paid test or DPP quiz is locked on the public test server. Free tests and open batch tests load directly here."
+                      : errorState?.message || "This test could not be opened right now."}
                 </p>
               </div>
             </div>

@@ -9,6 +9,9 @@ export default function DppQuiz() {
       batchId: sp.get("batchId") || "",
       scheduleId: sp.get("scheduleId") || "",
       testId: sp.get("testId") || "",
+      subjectId: sp.get("subjectId") || "",
+      cohortId: sp.get("cohortId") || "",
+      mappingId: sp.get("mappingId") || "",
       tag: sp.get("tag") || "Start",
       title: sp.get("title") || "DPP Quiz",
     };
@@ -24,6 +27,9 @@ export default function DppQuiz() {
       batchId={params.batchId}
       testId={params.testId}
       scheduleId={params.scheduleId}
+      subjectId={params.subjectId}
+      cohortId={params.cohortId}
+      mappingId={params.mappingId}
       testSource="BATCH_QUIZ"
       initialTag={params.tag}
       title={params.title}

@@ -101,6 +101,9 @@ export async function getPwMarcoGuestCookie(forceRefresh = false): Promise<strin
   return inflightCookiePromise;
 }
 
+// Pre-warm guest session cookie on startup so first video click saves ~1.2s
+void getPwMarcoGuestCookie().catch(() => {});
+
 export function decodePwMarcoPayload(raw: any): any {
   if (!raw || typeof raw !== "object") return raw;
   if (raw.n && raw.i && raw.d) {
@@ -127,6 +130,7 @@ export async function fetchPwMarcoJson(
     body?: any;
     referer?: string;
     timeoutMs?: number;
+    max5xxRetries?: number;
   },
 ): Promise<{ status: number; data: any; cookie: string }> {
   const base = await getPwMarcoBaseUrl();
@@ -134,7 +138,7 @@ export async function fetchPwMarcoJson(
     ? pathAndQuery
     : `${base}${pathAndQuery.startsWith("/") ? "" : "/"}${pathAndQuery}`;
 
-  const runAttempt = async (forceCookie: boolean) => {
+  const runAttempt = async (forceCookie: boolean): Promise<{ status: number; data: any; cookie: string }> => {
     const ck = await getPwMarcoGuestCookie(forceCookie);
     const headers: Record<string, string> = {
       "User-Agent":
@@ -153,33 +157,38 @@ export async function fetchPwMarcoJson(
       headers["Content-Type"] = "application/json";
       init.body = typeof options.body === "string" ? options.body : JSON.stringify(options.body);
     }
-    const resp = await fetch(targetUrl, init);
-    const newCk = extractCookieHeader(resp.headers);
-    if (newCk && newCk.includes("accessToken")) {
-      guestCookie = newCk;
-      guestCookieAt = Date.now();
-    }
-    const rawText = await resp.text();
-    let parsed: any = null;
     try {
-      parsed = JSON.parse(rawText);
+      const resp = await fetch(targetUrl, init);
+      const newCk = extractCookieHeader(resp.headers);
+      if (newCk && newCk.includes("accessToken")) {
+        guestCookie = newCk;
+        guestCookieAt = Date.now();
+      }
+      const rawText = await resp.text();
+      let parsed: any = null;
+      try {
+        parsed = JSON.parse(rawText);
+      } catch {
+        parsed = null;
+      }
+      const decoded = decodePwMarcoPayload(parsed);
+      return { status: resp.status, data: decoded, cookie: newCk || ck };
     } catch {
-      parsed = null;
+      return { status: 504, data: null, cookie: ck };
     }
-    const decoded = decodePwMarcoPayload(parsed);
-    return { status: resp.status, data: decoded, cookie: newCk || ck };
   };
 
   let result = await runAttempt(false);
   if (result.status === 401 || result.status === 403) {
     result = await runAttempt(true);
-  } else if (result.status >= 500) {
-    await new Promise((r) => setTimeout(r, 150));
-    result = await runAttempt(false);
-    if (result.status >= 500) {
-      await new Promise((r) => setTimeout(r, 200));
-      result = await runAttempt(true);
-    }
+    return result;
+  }
+
+  const maxRetries = options?.max5xxRetries ?? 2;
+  const delays = [200, 450, 800];
+  for (let i = 0; i < maxRetries && result.status >= 500; i++) {
+    await new Promise((r) => setTimeout(r, delays[i] ?? 500));
+    result = await runAttempt(i === maxRetries - 1);
   }
   return result;
 }
@@ -554,14 +563,9 @@ function toPwImageAsset(url?: string | null) {
   return { baseUrl: clean, key: "" };
 }
 
-export async function fetchPwMarcoTestPaper(params: {
-  batchId: string;
-  testId: string;
-  scheduleId?: string;
-  mappingId?: string;
-}): Promise<{
-  startData: any;
-  answers: Record<
+export interface PwMarcoTestResult {
+  startData?: any;
+  answers?: Record<
     string,
     {
       solutions: string[];
@@ -570,21 +574,52 @@ export async function fetchPwMarcoTestPaper(params: {
       solutionDescription?: any[] | null;
     }
   >;
-} | null> {
-  const { batchId, testId, scheduleId, mappingId } = params;
+  errorStatus?: number;
+  errorMessage?: string;
+}
+
+export async function fetchPwMarcoTestPaper(params: {
+  batchId: string;
+  testId: string;
+  scheduleId?: string;
+  mappingId?: string;
+  subjectId?: string;
+  cohortId?: string;
+}): Promise<PwMarcoTestResult | null> {
+  const { batchId, testId, scheduleId, mappingId, subjectId, cohortId } = params;
   const endpoint = scheduleId ? "start-dpp" : "start";
   const qs = new URLSearchParams({ testId, batchId });
   if (mappingId) qs.set("mappingId", mappingId);
+  if (subjectId) qs.set("subjectId", subjectId);
+  if (cohortId) qs.set("cohortId", cohortId);
   if (scheduleId) {
     qs.set("testSource", "BATCH_QUIZ");
     qs.set("exerciseId", testId);
     qs.set("batchScheduleId", scheduleId);
+  } else {
+    qs.set("testSource", "BATCH_TEST_SERIES");
+    qs.set("type", "Start");
   }
 
-  const r = await fetchPwMarcoJson(`/api/tests/${endpoint}?${qs.toString()}`, {
-    timeoutMs: 12000,
+  let r = await fetchPwMarcoJson(`/api/tests/${endpoint}?${qs.toString()}`, {
+    referer: `https://web.pwmarco.xyz/study/tests/${encodeURIComponent(testId)}`,
+    timeoutMs: 11000,
+    max5xxRetries: 3,
   });
-  if (r.status !== 200 || !r.data?.success || !r.data?.data) return null;
+
+  if (r.status !== 200 || !r.data?.success || !r.data?.data) {
+    const upstreamMsg = String(
+      r.data?.error?.message || r.data?.message || r.data?.error || "",
+    ).trim();
+    return {
+      errorStatus: r.status,
+      errorMessage:
+        upstreamMsg ||
+        (r.status >= 500
+          ? "Upstream test server temporarily returned 502. Please retry."
+          : undefined),
+    };
+  }
 
   const raw = r.data.data;
 

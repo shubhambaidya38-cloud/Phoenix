@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import { db, siteSettingsTable } from "@workspace/db";
 import { eq } from "drizzle-orm";
 import { resolvePdfKey, getResolverDiagnostics } from "../lib/pdfResolver";
-import { resolveStreamWithVidcloud } from "../lib/streamResolver";
+import { resolveStreamWithVidcloud, resolveStreamWithAryavidya } from "../lib/streamResolver";
 import {
   resolveWithOwnPwTokens,
   getActivePwTokensForBatch,
@@ -132,6 +132,12 @@ const CDN_HOSTS = [
   "web.pwmarco.xyz",
   "pwmarco.site",
   "studybeepro.site",
+  "de5.net",
+  "samfygros.com",
+  "s4-cdn.samfygros.com",
+  "aryavidya.cc",
+  "stream.aryavidya.cc",
+  "vidcloud.eu.org",
 ];
 const PDF_HOSTS = [
   "static.pw.live",
@@ -435,17 +441,7 @@ proxyRouter.get("/streamvideo-proxy", async (req, res) => {
 });
 
 // ── Dynamic Stream Cache & Resolver ────────────────────────────────────────────
-const STREAM_CACHE = new Map<string, { url: string; clearKeys: Record<string, string> }>([
-  [
-    "6ace17557f34f9fab31d7912", // Alternating Current 09 Resonance
-    {
-      url: "https://streamvideo.co.in/stream/l9MyqkGoXW6dT5guYqkqKK58QhZQkkkg8dFFgUTbuNd5pS4vzL-JjY93T8KzOZNlVKv404Ygczroulq5PioKuDSBDiZFlbHz0QfoG86m2imNSJy6X-5lb9lpKv_1lCcLuR1DmMpoTJebfbpSENEIRsIY74runkDkt0Z27brwny_XA5e03soUfCQ2WmUeUfqy-L8WbsIl-sp0yE4PPSV7Tbj-ZZknLPFrrTP5bR02j7bCx680P6JAPOl7tubU4MzvtMr11mBhrQ1hgo-ZxeBDt8evdaw67BVvK2gxIgw2jWXdgaRt03oqtwyKPK39iklRSYVhwfNyJUzqvmC6wbO-4GuthI02S4mkqWCJ8Cit3XUG9evi6GrCxKCaAz6nFo-p4ts3VjDQuwtFxqRDRbryndV2MlCLF0KzxGf-sZ7qncEm3AXwBK3dN7afJbxbh1NBshcApb8lqM4G2JBdWn12yXA049JEMKVT2wznNeIi121obYVA-G5uuVuEnbl6yKdIuuD7LNWSZVDCe4yBMRMEjlKar7Hq905bPad3dMLOSyHmYLik0CQaEKSfKxuPzv4ysJBYXT8N9LXs5V6cbBgoPE5lnzbr2AK6ZrunVEeHUaeXKxQ66rshW-_QBNN7lDRF0-x7OK2lwJ3irvWvsOAM-zvK48qWE_wDXuqov2f1v9r0F6-TLhDW25g1rSlPAGoI5H9VJUkoPKXYT6gYSZHf_OvTwZWXE3wxeZ9o7i6Y2tuHHZWRqY2rsOxVkoZloudsxOZochc8pAvUv_ZTBY_6u92vd4DxyrwPfcD5U-E2wjTfnQo-Jpi7vVvbnX_2E02XhxsLgzLdF4SWRP8_fpAe2eFlb7F8Ou7lJoEpaJxauKngZXDRDo1sP8NyzZ5dKfY_YLgsEAmxAMuN2o-iF-8TEVGRfWuQHuLJhVl60h9Efk2GfP1kLT_F7tb-llaPBd_jqG4Ky1-Pkj6bwQtnrQEIMO8DoKfP_o2aHiLUV4dinPU/master.mpd",
-      clearKeys: {
-        "c3309b3c8adb80a4a32500aac3e11e2d": "eda5ec0a3989ac1fb0c955cbcde72e10"
-      }
-    }
-  ]
-]);
+const STREAM_CACHE = new Map<string, { url: string; clearKeys: Record<string, string> }>();
 
 // Endpoint to save or resolve a stream URL/mediaToken dynamically
 proxyRouter.post("/save-stream", async (req, res) => {
@@ -571,6 +567,328 @@ proxyRouter.get("/own-stream-url", async (req, res) => {
 
 const BATCH_SUBJECT_CACHE = new Map<string, { subjectIds: string[]; expiresAt: number }>();
 
+type FastCandidateResult = {
+  url: string;
+  clearKeys: Record<string, string> | null;
+  format: "dash" | "hls";
+  title: string;
+  source: string;
+  sourceId?: string | null;
+  expiresAt?: number | null;
+  expiresInMs?: number | null;
+  refreshInMs?: number | null;
+  signatureExpireAt?: number | null;
+  signatureRefreshAt?: number | null;
+  serverNow?: number | null;
+  sessionCookie?: string;
+};
+
+const FAST_STREAM_CACHE = new Map<string, { result: FastCandidateResult; cachedAt: number; expiresAt: number }>();
+const FAST_STREAM_INFLIGHT = new Map<string, Promise<FastCandidateResult>>();
+
+interface MediaCacheEntry {
+  status: number;
+  contentType: string;
+  body: Buffer;
+  expiresAt: number;
+}
+const MEDIA_CACHE = new Map<string, MediaCacheEntry>();
+const MEDIA_INFLIGHT = new Map<string, Promise<MediaCacheEntry | null>>();
+const MANIFEST_SEGMENTS_INDEX = new Map<string, { orderedSegments: string[]; cookie: string; expiresAt: number }>();
+const SEGMENT_TO_MANIFEST = new Map<string, string>();
+let mediaCacheBytes = 0;
+const MAX_MEDIA_CACHE_BYTES = 72 * 1024 * 1024;
+const MEDIA_CACHE_TTL_MS = 3 * 60_000;
+
+function putMediaCache(url: string, entry: MediaCacheEntry) {
+  if (entry.body.length > 20 * 1024 * 1024) return;
+  const existing = MEDIA_CACHE.get(url);
+  if (existing) {
+    mediaCacheBytes -= existing.body.length;
+    MEDIA_CACHE.delete(url);
+  }
+  while (mediaCacheBytes + entry.body.length > MAX_MEDIA_CACHE_BYTES && MEDIA_CACHE.size > 0) {
+    const oldestKey = MEDIA_CACHE.keys().next().value;
+    if (!oldestKey) break;
+    const oldVal = MEDIA_CACHE.get(oldestKey);
+    if (oldVal) mediaCacheBytes -= oldVal.body.length;
+    MEDIA_CACHE.delete(oldestKey);
+  }
+  MEDIA_CACHE.set(url, entry);
+  mediaCacheBytes += entry.body.length;
+}
+
+function getMediaCache(url: string): MediaCacheEntry | null {
+  const hit = MEDIA_CACHE.get(url);
+  if (!hit) return null;
+  if (hit.expiresAt <= Date.now()) {
+    mediaCacheBytes -= hit.body.length;
+    MEDIA_CACHE.delete(url);
+    return null;
+  }
+  return hit;
+}
+
+function extractM3u8Segments(manifestText: string, baseHref: string): string[] {
+  const segs: string[] = [];
+  for (const rawLine of manifestText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    try {
+      segs.push(new URL(line, baseHref).href);
+    } catch {
+      // ignore invalid line
+    }
+  }
+  return segs;
+}
+
+async function prefetchBinaryAsset(targetUrl: string, cookieStr?: string): Promise<MediaCacheEntry | null> {
+  const cached = getMediaCache(targetUrl);
+  if (cached) return cached;
+
+  const existingInflight = MEDIA_INFLIGHT.get(targetUrl);
+  if (existingInflight) return existingInflight;
+
+  const promise = (async (): Promise<MediaCacheEntry | null> => {
+    try {
+      const parsed = new URL(targetUrl);
+      const isPwMarco =
+        parsed.hostname.includes("pwmarco") ||
+        parsed.pathname.includes("/api/lm/") ||
+        parsed.pathname.includes("/api/ls/");
+      const ck = isPwMarco ? (cookieStr || latestPwMarcoCookie || (await getPwMarcoGuestCookie())) : "";
+      const headers: Record<string, string> = isPwMarco
+        ? {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+            Origin: parsed.origin,
+            Referer: `${parsed.origin}/watch`,
+            Accept: "*/*",
+            ...(ck ? { Cookie: ck } : {}),
+          }
+        : CDN_HEADER_VARIANTS[2];
+
+      const resp = await fetch(targetUrl, { headers, signal: AbortSignal.timeout(45_000) });
+      if (!resp.ok) return null;
+      const arr = await resp.arrayBuffer();
+      const buf = Buffer.from(arr);
+      if (buf.length === 0) return null;
+      const entry: MediaCacheEntry = {
+        status: resp.status,
+        contentType: resp.headers.get("content-type") || "video/mp2t",
+        body: buf,
+        expiresAt: Date.now() + MEDIA_CACHE_TTL_MS,
+      };
+      putMediaCache(targetUrl, entry);
+      return entry;
+    } catch {
+      return null;
+    } finally {
+      MEDIA_INFLIGHT.delete(targetUrl);
+    }
+  })();
+
+  MEDIA_INFLIGHT.set(targetUrl, promise);
+  return promise;
+}
+
+function prewarmNextSegments(currentSegUrl: string, count = 1) {
+  const manifestUrl = SEGMENT_TO_MANIFEST.get(currentSegUrl);
+  if (!manifestUrl) return;
+  const idxInfo = MANIFEST_SEGMENTS_INDEX.get(manifestUrl);
+  if (!idxInfo || idxInfo.expiresAt <= Date.now()) return;
+  const pos = idxInfo.orderedSegments.indexOf(currentSegUrl);
+  if (pos < 0) return;
+  for (let offset = 1; offset <= count; offset++) {
+    const nextSeg = idxInfo.orderedSegments[pos + offset];
+    if (nextSeg && !getMediaCache(nextSeg) && !MEDIA_INFLIGHT.has(nextSeg)) {
+      void prefetchBinaryAsset(nextSeg, idxInfo.cookie);
+    }
+  }
+}
+
+function extractDashPrewarmUrls(mpdText: string, streamUrl: string): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const addUrl = (relOrAbs: string, baseHref: string) => {
+    try {
+      const abs = new URL(relOrAbs.replace(/&amp;/g, "&"), baseHref).href;
+      if (!seen.has(abs)) {
+        seen.add(abs);
+        out.push(abs);
+      }
+    } catch {
+      // ignore invalid URL
+    }
+  };
+
+  const baseMatch = mpdText.match(/<BaseURL>([^<]+)<\/BaseURL>/i);
+  const rawBase = baseMatch?.[1]?.trim();
+  let resolvedBase = streamUrl;
+  if (rawBase) {
+    try {
+      resolvedBase = new URL(rawBase.replace(/&amp;/g, "&"), streamUrl).href;
+    } catch {
+      resolvedBase = streamUrl;
+    }
+  }
+
+  // Extract SegmentTemplate pairs (prioritize audio + 480 + 360 + 720)
+  const priorityPaths: string[] = [];
+  const secondaryPaths: string[] = [];
+  const tplMatches = mpdText.matchAll(/<SegmentTemplate\b([^>]+)>/gi);
+  for (const m of tplMatches) {
+    const attrs = m[1] || "";
+    const initAttr = attrs.match(/\binitialization="([^"]+)"/i)?.[1];
+    const mediaAttr = attrs.match(/\bmedia="([^"]+)"/i)?.[1];
+    const repIdMatch = attrs.match(/\b(?:id)="([^"]+)"/i)?.[1] || "0";
+    const startNumMatch = Number(attrs.match(/\bstartNumber="(\d+)"/i)?.[1] || "1");
+    const firstNum = Number.isFinite(startNumMatch) && startNumMatch > 0 ? startNumMatch : 1;
+
+    const bucket =
+      (initAttr || mediaAttr || "").match(/\/(audio|480|360)\//i)
+        ? priorityPaths
+        : secondaryPaths;
+
+    if (initAttr) {
+      bucket.push(initAttr.replace(/\$RepresentationID\$/g, repIdMatch));
+    }
+    if (mediaAttr) {
+      bucket.push(
+        mediaAttr
+          .replace(/\$RepresentationID\$/g, repIdMatch)
+          .replace(/\$Number(?:%0\d+d)?\$/g, String(firstNum)),
+      );
+      if ((mediaAttr || "").includes("/audio/") || (mediaAttr || "").includes("/480/")) {
+        bucket.push(
+          mediaAttr
+            .replace(/\$RepresentationID\$/g, repIdMatch)
+            .replace(/\$Number(?:%0\d+d)?\$/g, String(firstNum + 1)),
+        );
+      }
+    }
+  }
+
+  for (const rel of [...priorityPaths, ...secondaryPaths].slice(0, 10)) {
+    addUrl(rel, resolvedBase);
+  }
+  return out;
+}
+
+function prewarmNextDashSegments(currentUrl: string, cookieStr?: string) {
+  try {
+    const m = currentUrl.match(/^(https?:\/\/[^/]+\/api\/ls\/[^?#]+\/)(\d+)(\.mp4.*)$/i);
+    if (!m) return;
+    const [, prefix, numStr, suffix] = m;
+    const num = Number(numStr);
+    if (!Number.isFinite(num) || num < 0) return;
+    for (let offset = 1; offset <= 2; offset++) {
+      const nextUrl = `${prefix}${num + offset}${suffix}`;
+      if (!getMediaCache(nextUrl) && !MEDIA_INFLIGHT.has(nextUrl)) {
+        void prefetchBinaryAsset(nextUrl, cookieStr);
+      }
+    }
+  } catch {
+    // ignore
+  }
+}
+
+async function prewarmHlsPipeline(streamUrl: string, cookieStr?: string): Promise<void> {
+  if (!streamUrl || !streamUrl.toLowerCase().includes(".m3u8")) return;
+  try {
+    const parsed = new URL(streamUrl);
+    const isPwMarco =
+      parsed.hostname.includes("pwmarco") ||
+      parsed.pathname.includes("/api/lm/") ||
+      parsed.pathname.includes("/api/ls/");
+    const isLm = parsed.pathname.includes("/api/lm/");
+    const ck = isPwMarco ? (cookieStr || latestPwMarcoCookie || (await getPwMarcoGuestCookie())) : "";
+    const headers: Record<string, string> = isPwMarco
+      ? {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+          Origin: parsed.origin,
+          Referer: `${parsed.origin}/watch`,
+          Accept: "*/*",
+          ...(ck ? { Cookie: ck } : {}),
+        }
+      : CDN_HEADER_VARIANTS[2];
+
+    const entry = getMediaCache(streamUrl);
+    let m3u8Text = entry ? entry.body.toString("utf8") : "";
+    if (!m3u8Text) {
+      const resp = await fetch(streamUrl, { headers, signal: AbortSignal.timeout(15_000) });
+      if (!resp.ok) return;
+      m3u8Text = await resp.text();
+      if (!m3u8Text.includes("#EXTM3U")) return;
+      putMediaCache(streamUrl, {
+        status: resp.status,
+        contentType: "application/vnd.apple.mpegurl",
+        body: Buffer.from(m3u8Text, "utf8"),
+        expiresAt: Date.now() + 90_000,
+      });
+    }
+
+    const segments = extractM3u8Segments(m3u8Text, parsed.href);
+    if (segments.length > 0) {
+      MANIFEST_SEGMENTS_INDEX.set(parsed.href, {
+        orderedSegments: segments,
+        cookie: ck,
+        expiresAt: Date.now() + 10 * 60_000,
+      });
+      for (const seg of segments) {
+        SEGMENT_TO_MANIFEST.set(seg, parsed.href);
+      }
+      // If this is a master playlist pointing to a child .m3u8, recursively prewarm first variant
+      if (segments[0].toLowerCase().includes(".m3u8")) {
+        await prewarmHlsPipeline(segments[0], ck);
+      } else if (!isLm) {
+        // Only buffer small HLS segments; huge /api/lm/ segments stream faster progressively
+        void prefetchBinaryAsset(segments[0], ck);
+        if (segments[1]) void prefetchBinaryAsset(segments[1], ck);
+      }
+    }
+  } catch {
+    // non-fatal warm-up
+  }
+}
+
+async function prewarmDashManifest(streamUrl: string, cookieStr?: string) {
+  try {
+    if (!streamUrl) return;
+    const ck = cookieStr || latestPwMarcoCookie || (await getPwMarcoGuestCookie());
+    const cached = getMediaCache(streamUrl);
+    let mpdText = cached ? cached.body.toString("utf8") : "";
+    if (!mpdText) {
+      const parsed = new URL(streamUrl);
+      const headers: Record<string, string> = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        Accept: "*/*",
+        Referer: `${parsed.origin}/`,
+        Origin: parsed.origin,
+        ...(ck ? { Cookie: ck } : {}),
+      };
+      const resp = await fetch(streamUrl, { headers, signal: AbortSignal.timeout(12_000) });
+      if (!resp.ok) return;
+      mpdText = await resp.text();
+      if (!mpdText.includes("<MPD")) return;
+      putMediaCache(streamUrl, {
+        status: resp.status,
+        contentType: resp.headers.get("content-type") || "application/dash+xml",
+        body: Buffer.from(mpdText, "utf8"),
+        expiresAt: Date.now() + 90_000,
+      });
+    }
+    const initAndFirstSegs = extractDashPrewarmUrls(mpdText, streamUrl);
+    for (const segUrl of initAndFirstSegs) {
+      if (!getMediaCache(segUrl) && !MEDIA_INFLIGHT.has(segUrl)) {
+        void prefetchBinaryAsset(segUrl, ck);
+      }
+    }
+  } catch {
+    // non-fatal warm-up
+  }
+}
+
 function normalizeEpochMs(rawVal: unknown): number | null {
   const num = Number(rawVal);
   if (!Number.isFinite(num) || num <= 1_000_000_000) return null;
@@ -587,6 +905,23 @@ async function resolveFastStreamCandidates(params: {
   preferredSource?: string;
 }) {
   const { batchId, subjectId, lectureId, scheduleId, title, forceRefresh, preferredSource } = params;
+  const cacheKey = `${batchId}:${lectureId}`;
+  const nowCheck = Date.now();
+  if (!forceRefresh) {
+    const hit = FAST_STREAM_CACHE.get(cacheKey);
+    if (hit && hit.expiresAt > nowCheck) {
+      if (hit.result.format === "hls") {
+        void prewarmHlsPipeline(hit.result.url, hit.result.sessionCookie);
+      } else if (hit.result.format === "dash") {
+        void prewarmDashManifest(hit.result.url, hit.result.sessionCookie);
+      }
+      return hit.result;
+    }
+    const inflight = FAST_STREAM_INFLIGHT.get(cacheKey);
+    if (inflight) return inflight;
+  }
+
+  const runResolution = async (): Promise<FastCandidateResult> => {
   const base = await getPwMarcoUrl();
 
   let effectiveSubjectId = subjectId;
@@ -598,6 +933,7 @@ async function resolveFastStreamCandidates(params: {
       try {
         const pwApi = await getPwApiUrl();
         const bRes = await fetch(`${pwApi}/v3/batches/${encodeURIComponent(batchId)}/details`, {
+          headers: { Origin: "https://pwx.pages.dev", Referer: "https://pwx.pages.dev/" },
           signal: AbortSignal.timeout(2500),
         });
         if (bRes.ok) {
@@ -616,21 +952,7 @@ async function resolveFastStreamCandidates(params: {
     }
   }
 
-  type FastCandidate = {
-    url: string;
-    clearKeys: Record<string, string> | null;
-    format: "dash" | "hls";
-    title: string;
-    source: string;
-    sourceId?: string | null;
-    expiresAt?: number | null;
-    expiresInMs?: number | null;
-    refreshInMs?: number | null;
-    signatureExpireAt?: number | null;
-    signatureRefreshAt?: number | null;
-    serverNow?: number | null;
-    sessionCookie?: string;
-  };
+  type FastCandidate = FastCandidateResult;
 
   const racers: Promise<FastCandidate>[] = [];
 
@@ -671,23 +993,40 @@ async function resolveFastStreamCandidates(params: {
         childId: lectureId,
         title: title || "Lecture",
       });
-      const r = await fetchPwMarcoJson(`/api/lecture-stream?${qs.toString()}`, {
-        referer: `${base}/watch?batchId=${encodeURIComponent(batchId || "")}`,
-        timeoutMs: 14000,
-      });
-      if (r.cookie) latestPwMarcoCookie = r.cookie;
-      const inner = r.data?.data ?? r.data;
-      const rawSrc =
+      const attemptFetch = (timeoutMs = 5500) =>
+        fetchPwMarcoJson(`/api/lecture-stream?${qs.toString()}`, {
+          referer: `${base}/watch?batchId=${encodeURIComponent(batchId || "")}`,
+          timeoutMs,
+          max5xxRetries: 1,
+        });
+      let r = await attemptFetch(5500).catch(() => null);
+      let inner = r?.data?.data ?? r?.data;
+      let rawSrc =
         inner?.url ||
         inner?.mpd_url ||
         inner?.m3u8_url ||
         inner?.hls_url ||
         inner?.videoUrl ||
-        r.data?.src ||
+        r?.data?.src ||
         "";
       if (!rawSrc || typeof rawSrc !== "string") {
+        // Retry once with refreshed cookie on transient empty/5xx response
+        await getPwMarcoGuestCookie(true).catch(() => "");
+        r = await attemptFetch(4500).catch(() => null);
+        inner = r?.data?.data ?? r?.data;
+        rawSrc =
+          inner?.url ||
+          inner?.mpd_url ||
+          inner?.m3u8_url ||
+          inner?.hls_url ||
+          inner?.videoUrl ||
+          r?.data?.src ||
+          "";
+      }
+      if (!r || !rawSrc || typeof rawSrc !== "string") {
         throw new Error("lecture-stream empty");
       }
+      if (r.cookie) latestPwMarcoCookie = r.cookie;
       const fullSrc = rawSrc.startsWith("http")
         ? rawSrc
         : `${base}${rawSrc.startsWith("/") ? "" : "/"}${rawSrc}`;
@@ -822,39 +1161,161 @@ async function resolveFastStreamCandidates(params: {
     );
   }
 
-  if (preferredSource) {
-    let preferredDone = false;
-    const markDone = () => {
-      preferredDone = true;
-    };
-    const delayedRacers = racers.map((p) =>
-      p.then((res) => {
-        if (res.source === preferredSource) {
-          markDone();
-          return res;
+  // Racer 5: stream.aryavidya.cc (fast challenge-solved stream extractor, incl. de5.net / samfygros)
+  if (batchId && lectureId) {
+    racers.push(
+      (async () => {
+        const av = await resolveStreamWithAryavidya(
+          batchId,
+          effectiveSubjectId,
+          lectureId,
+          title,
+        );
+        if (!av?.streamUrl) throw new Error("aryavidya unavailable");
+        const isDash = av.streamUrl.toLowerCase().includes(".mpd");
+        let clearKeys: Record<string, string> | null = av.clearKeys || null;
+        if (clearKeys && Object.keys(clearKeys).length > 0) {
+          rememberClearKeys(lectureId, clearKeys);
+        } else if (isDash) {
+          const known = getKnownClearKeys(lectureId);
+          if (known) {
+            clearKeys = known;
+          } else {
+            throw new Error("aryavidya DASH missing clearKeys");
+          }
         }
-        return new Promise<FastCandidate>((resolve) => {
-          const deadline = Date.now() + 2400;
-          const check = () => {
-            if (preferredDone || Date.now() >= deadline) {
-              resolve(res);
-            } else {
-              setTimeout(check, 80);
-            }
-          };
-          check();
-        });
-      }).catch((err) => {
-        // Don't hold alternates if preferredSource might be the one that failed;
-        // check timing gracefully via Promise.any fallback.
-        throw err;
-      }),
+        return {
+          url: av.streamUrl,
+          clearKeys,
+          format: isDash ? "dash" : "hls",
+          title: av.title || title || "Lecture",
+          source: "aryavidya",
+        };
+      })(),
     );
-    return Promise.any(delayedRacers);
+
+    // Racer 6: vidcloud.eu.org extractor (returns fast on 403 or resolves when accessible)
+    racers.push(
+      (async () => {
+        const vc = await resolveStreamWithVidcloud(
+          batchId,
+          effectiveSubjectId,
+          lectureId,
+        );
+        if (!vc?.streamUrl) throw new Error("vidcloud unavailable");
+        const isDash = vc.streamUrl.toLowerCase().includes(".mpd");
+        let clearKeys: Record<string, string> | null = vc.clearKeys || null;
+        if (clearKeys && Object.keys(clearKeys).length > 0) {
+          rememberClearKeys(lectureId, clearKeys);
+        } else if (isDash) {
+          const known = getKnownClearKeys(lectureId);
+          if (known) {
+            clearKeys = known;
+          } else {
+            throw new Error("vidcloud DASH missing clearKeys");
+          }
+        }
+        return {
+          url: vc.streamUrl,
+          clearKeys,
+          format: isDash ? "dash" : "hls",
+          title: vc.title || title || "Lecture",
+          source: "vidcloud",
+        };
+      })(),
+    );
   }
 
-  return Promise.any(racers);
+  const raceWinnerPromise = preferredSource
+    ? (() => {
+        let preferredDone = false;
+        const markDone = () => {
+          preferredDone = true;
+        };
+        const delayedRacers = racers.map((p) =>
+          p
+            .then((res) => {
+              if (res.source === preferredSource) {
+                markDone();
+                return res;
+              }
+              return new Promise<FastCandidate>((resolve) => {
+                const deadline = Date.now() + 1200;
+                const check = () => {
+                  if (preferredDone || Date.now() >= deadline) {
+                    resolve(res);
+                  } else {
+                    setTimeout(check, 60);
+                  }
+                };
+                check();
+              });
+            })
+            .catch((err) => {
+              throw err;
+            }),
+        );
+        return Promise.any(delayedRacers);
+      })()
+    : Promise.any(racers);
+
+  const winner = await Promise.race([
+    raceWinnerPromise,
+    new Promise<never>((_, reject) =>
+      setTimeout(() => reject(new Error("Fast stream race timeout")), 8_500),
+    ),
+  ]);
+  const nowDone = Date.now();
+  const ttlMs = winner.expiresInMs && winner.expiresInMs > 15_000
+    ? Math.min(90_000, winner.expiresInMs - 15_000)
+    : 60_000;
+  FAST_STREAM_CACHE.set(cacheKey, {
+    result: winner,
+    cachedAt: nowDone,
+    expiresAt: nowDone + ttlMs,
+  });
+  if (winner.format === "hls") {
+    void prewarmHlsPipeline(winner.url, winner.sessionCookie);
+  } else if (winner.format === "dash") {
+    void prewarmDashManifest(winner.url, winner.sessionCookie);
+  }
+  return winner;
+  };
+
+  if (forceRefresh) {
+    FAST_STREAM_CACHE.delete(cacheKey);
+    return runResolution();
+  }
+  const p = runResolution().finally(() => {
+    FAST_STREAM_INFLIGHT.delete(cacheKey);
+  });
+  FAST_STREAM_INFLIGHT.set(cacheKey, p);
+  return p;
 }
+
+proxyRouter.all("/prefetch-stream", async (req, res) => {
+  const input = {
+    ...(req.query as Record<string, string>),
+    ...(req.body && typeof req.body === "object" ? req.body : {}),
+  } as Record<string, string>;
+  const bId = String(input.batchId || "").trim();
+  const sId = String(input.subjectId || "").trim();
+  const lId = String(input.lectureId || input.childId || input.videoId || "").trim();
+  const title = String(input.title || "").trim();
+  applySiteCors(req, res);
+  if (!bId || !lId) {
+    res.json({ ok: false });
+    return;
+  }
+  void resolveFastStreamCandidates({
+    batchId: bId,
+    subjectId: sId,
+    lectureId: lId,
+    scheduleId: lId,
+    title: title || "Lecture",
+  }).catch(() => {});
+  res.json({ ok: true, warming: true });
+});
 
 // ── pwmarco primary stream URL proxy (races all fast providers in parallel) ───
 proxyRouter.get("/pwmarco-primary-stream", async (req, res) => {
@@ -929,66 +1390,30 @@ proxyRouter.get("/pwmarco-video-url", async (req, res) => {
 
   const base = await getPwMarcoUrl();
 
-  // Try dynamic resolvers first
-  if (batchId && targetId) {
-    const dynamicResolved = await resolveWithDynamicResolvers({
-      batchId,
+  // Fast parallel race through active fast resolvers first (avoids 20s sequential 404 stalls)
+  try {
+    const fast = await resolveFastStreamCandidates({
+      batchId: batchId || "",
       subjectId: subjectId || "",
-      childId: targetId,
       lectureId: targetId,
       scheduleId: targetId,
       forceRefresh: refresh === "1" || refresh === "true",
     });
-    if (dynamicResolved) {
-      const resolvedUrl = dynamicResolved.url.startsWith("/")
-        ? `${base}${dynamicResolved.url}`
-        : dynamicResolved.url;
+    if (fast?.url) {
       res.json({
         success: true,
         data: {
-          url: resolvedUrl,
-          clearKeys: dynamicResolved.clearKeys,
-          format: dynamicResolved.format,
-          title: dynamicResolved.title,
+          url: fast.url,
+          clearKeys: fast.clearKeys,
+          format: fast.format,
+          title: fast.title,
+          sourceId: fast.sourceId ?? null,
         },
-        ...(latestPwMarcoCookie ? { sessionCookie: latestPwMarcoCookie } : {}),
+        ...(fast.sessionCookie || latestPwMarcoCookie
+          ? { sessionCookie: fast.sessionCookie || latestPwMarcoCookie }
+          : {}),
       });
       return;
-    }
-  }
-
-  // Try primary-stream (web.pwmarco.xyz API)
-  try {
-    const primUrl = `${base}/api/primary-stream?batchId=${encodeURIComponent(batchId || "")}&subjectId=${encodeURIComponent(subjectId || "")}&lectureId=${encodeURIComponent(targetId)}&altLectureId=&scheduleId=${encodeURIComponent(targetId)}`;
-    const primUpstream = await fetch(primUrl, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Referer": `${base}/watch?batchId=${encodeURIComponent(batchId || "")}`,
-        "Accept": "application/json, text/plain, */*",
-      },
-      signal: AbortSignal.timeout(10000),
-    });
-    const primCookie = extractCookieHeader(primUpstream.headers);
-    if (primCookie) latestPwMarcoCookie = primCookie;
-
-    const primData: any = await primUpstream.json().catch(() => null);
-    if (primData && typeof primData === "object" && primData.n && primData.i && primData.d) {
-      const decrypted = decryptPwMarcoV2Node(primData);
-      if (decrypted?.src) {
-        const fullSrc = decrypted.src.startsWith("http") ? decrypted.src : `${base}${decrypted.src.startsWith("/") ? "" : "/"}${decrypted.src}`;
-        res.json({
-          success: true,
-          data: {
-            url: fullSrc,
-            clearKeys: decrypted.clearKeys || null,
-            format: decrypted.format || "hls",
-            title: decrypted.title || "Lecture",
-            sourceId: decrypted.sourceId || null,
-          },
-          sessionCookie: primCookie || latestPwMarcoCookie,
-        });
-        return;
-      }
     }
   } catch {
     // fallback to legacy /api/get-video-url
@@ -1012,7 +1437,7 @@ proxyRouter.get("/pwmarco-video-url", async (req, res) => {
         "Referer": `${base}/`,
         "Accept": "application/json, text/plain, */*",
       },
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(8000),
     });
     const cookieStr = extractCookieHeader(upstream.headers);
     if (cookieStr) {
@@ -1320,19 +1745,60 @@ proxyRouter.get("/aryavidya-embed", async (req, res) => {
       }
     }
 
-    // Rewrite relative API calls to our backend proxy
+    // Rewrite static relative API calls to our backend proxy
     html = html.replace(/(["\x27`])(?:\.\/)?api\//g, "$1/api/aryavidya-proxy/api/");
+    html = html.replace(/(["\x27`])(?:\.\/)?arshya\//g, "$1/api/aryavidya-proxy/arshya/");
     html = html.replace(/<script[^>]*rocket-loader[^>]*><\/script>/gi, '');
 
     // Remove third-party Telegram channel links
     html = html.replace(/https:\/\/t\.me\/\+7ZOFDDkVnTBjM2E1/g, "#");
     html = html.replace(/https:\/\/t\.me\/curropted_files/g, "#");
 
-    // Inject document.cookie and guarantee getCookie('_pw_sec_chk') returns the token
+    // Inject runtime fetch/XHR interceptor (handles obfuscated runtime strings like api/video-url-details.php)
+    // plus _pw_sec_chk cookie token when solved
+    const tokenJs = token
+      ? `try{document.cookie="_pw_sec_chk=${token}; path=/; max-age=86400;";window._pw_sec_token="${token}";}catch(e){}`
+      : "";
+    const headInterceptor = `<script>(function(){${tokenJs}
+function rewriteAryaUrl(u){
+  if(typeof u!=="string")return u;
+  if(u.indexOf("/api/aryavidya-proxy/")!==-1)return u;
+  if(u.indexOf("https://stream.aryavidya.cc/")===0)return "/api/aryavidya-proxy/"+u.slice("https://stream.aryavidya.cc/".length);
+  if(u.indexOf("http://stream.aryavidya.cc/")===0)return "/api/aryavidya-proxy/"+u.slice("http://stream.aryavidya.cc/".length);
+  var c=u.replace(/^\\.\\//,"");
+  if(c.indexOf("/api/")===0)return "/api/aryavidya-proxy"+c;
+  if(c.indexOf("api/")===0||c.indexOf("arshya/")===0)return "/api/aryavidya-proxy/"+c;
+  return u;
+}
+if(typeof window.fetch==="function"){
+  var origFetch=window.fetch.bind(window);
+  window.fetch=function(input,init){
+    try{
+      if(typeof input==="string"){input=rewriteAryaUrl(input);}
+      else if(input&&typeof input.url==="string"){
+        var nu=rewriteAryaUrl(input.url);
+        if(nu!==input.url)input=new Request(nu,input);
+      }
+    }catch(e){}
+    return origFetch(input,init);
+  };
+}
+if(typeof XMLHttpRequest!=="undefined"){
+  var origOpen=XMLHttpRequest.prototype.open;
+  XMLHttpRequest.prototype.open=function(method,url){
+    try{if(typeof url==="string")arguments[1]=rewriteAryaUrl(url);}catch(e){}
+    return origOpen.apply(this,arguments);
+  };
+}
+})();</script>`;
+
     if (token) {
-      html = html.replace("getCookie('_pw_sec_chk')", `(getCookie('_pw_sec_chk') || '${token}')`);
-      const cookieInject = `<script>try{document.cookie = "_pw_sec_chk=${token}; path=/; max-age=86400;"; window._pw_sec_token = "${token}";}catch(e){}</script>`;
-      html = html.replace("<head>", `<head>${cookieInject}`);
+      html = html.replace(/getCookie\(['"]_pw_sec_chk['"]\)/g, `(getCookie('_pw_sec_chk') || '${token}')`);
+    }
+    if (/<head[^>]*>/i.test(html)) {
+      html = html.replace(/<head[^>]*>/i, (m) => `${m}${headInterceptor}`);
+    } else {
+      html = `${headInterceptor}${html}`;
     }
 
     res.removeHeader("X-Frame-Options");
@@ -1340,7 +1806,13 @@ proxyRouter.get("/aryavidya-embed", async (req, res) => {
     res.setHeader("Content-Type", "text/html; charset=utf-8");
     applySiteCors(req, res);
     if (token) {
-      res.setHeader("Set-Cookie", `_pw_sec_chk=${token}; Path=/; SameSite=Lax`);
+      const isHttps = req.secure || req.headers["x-forwarded-proto"] === "https";
+      res.setHeader(
+        "Set-Cookie",
+        isHttps
+          ? `_pw_sec_chk=${token}; Path=/; SameSite=None; Secure`
+          : `_pw_sec_chk=${token}; Path=/; SameSite=Lax`,
+      );
     }
     res.send(html);
   } catch (err) {
@@ -1797,8 +2269,15 @@ proxyRouter.get(["/pdf", "/proxy-pdf"], async (req, res) => {
     return;
   }
 
-  let fullUrl = rawUrl;
-  if (!fullUrl.startsWith("http")) fullUrl = `https://${fullUrl}`;
+  let fullUrl = rawUrl.trim();
+  if (!fullUrl.startsWith("http")) {
+    const firstSeg = fullUrl.replace(/^\/+/, "").split("/")[0] || "";
+    if (!isAllowedPdfHost(firstSeg) && !firstSeg.includes(".")) {
+      fullUrl = `https://static.pw.live/${fullUrl.replace(/^\/+/, "")}`;
+    } else {
+      fullUrl = `https://${fullUrl.replace(/^\/+/, "")}`;
+    }
+  }
 
   let parsed: URL;
   try {
@@ -1808,44 +2287,90 @@ proxyRouter.get(["/pdf", "/proxy-pdf"], async (req, res) => {
     return;
   }
 
+  if (!parsed.pathname || parsed.pathname === "/") {
+    res.status(404).json({ error: "Missing PDF file path" });
+    return;
+  }
+
   if (!isAllowedPdfHost(parsed.hostname)) {
     res.status(403).json({ error: "Host not allowed" });
     return;
   }
 
   try {
-    const isMarcoPdf = parsed.hostname.includes("pwmarco");
-    const pdfCookie = isMarcoPdf ? await getPwMarcoGuestCookie() : "";
-    const upstream = await fetch(fullUrl, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        "Referer": isMarcoPdf ? `${parsed.origin}/study` : "https://www.pw.live/",
-        "Origin": isMarcoPdf ? parsed.origin : "https://www.pw.live",
-        ...(pdfCookie ? { Cookie: pdfCookie } : {}),
-      },
-      signal: AbortSignal.timeout(15000),
-    });
+    const fetchPdfCandidate = async (candidateUrl: string) => {
+      let cUrl: URL;
+      try {
+        cUrl = new URL(candidateUrl);
+      } catch {
+        return null;
+      }
+      const isMarcoPdf = cUrl.hostname.includes("pwmarco");
+      const pdfCookie = isMarcoPdf ? await getPwMarcoGuestCookie() : "";
+      const upstream = await fetch(candidateUrl, {
+        redirect: "follow",
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+          "Referer": isMarcoPdf ? `${cUrl.origin}/study` : "https://www.pw.live/",
+          "Origin": isMarcoPdf ? cUrl.origin : "https://www.pw.live",
+          ...(pdfCookie ? { Cookie: pdfCookie } : {}),
+        },
+        signal: AbortSignal.timeout(20000),
+      });
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      const upstreamCt = (upstream.headers.get("content-type") || "").toLowerCase();
+      const headStr = buf.subarray(0, 64).toString("utf8").trimStart().toLowerCase();
+      const looksHtml =
+        upstreamCt.includes("text/html") ||
+        headStr.startsWith("<!doctype") ||
+        headStr.startsWith("<html");
+      return { upstream, buf, upstreamCt, looksHtml };
+    };
+
+    const mediaMatch = parsed.hostname.includes("pwmarco")
+      ? parsed.pathname.match(/^\/api\/media\/[^/]+\/(.+)$/i)
+      : null;
+    const candidates = mediaMatch?.[1]
+      ? [`https://static.pw.live/${mediaMatch[1].replace(/^\/+/, "")}`, fullUrl]
+      : [fullUrl];
+
+    let chosen: Awaited<ReturnType<typeof fetchPdfCandidate>> = null;
+    for (const candidateUrl of candidates) {
+      const attempt = await fetchPdfCandidate(candidateUrl).catch(() => null);
+      if (attempt && attempt.upstream.ok && !attempt.looksHtml && attempt.buf.length > 0) {
+        chosen = attempt;
+        break;
+      }
+      if (!chosen && attempt) {
+        chosen = attempt;
+      }
+    }
+
+    if (!chosen || !chosen.upstream.ok || chosen.looksHtml || chosen.buf.length === 0) {
+      applySiteCors(req, res);
+      res.status(chosen && chosen.upstream.status >= 400 ? chosen.upstream.status : 404).json({
+        error: "PDF file unavailable from upstream",
+      });
+      return;
+    }
+
+    const { buf, upstreamCt } = chosen;
 
     const safeFilename = (filename || "Document.pdf").replace(/[^a-zA-Z0-9_.\- ]/g, "_");
 
     applySiteCors(req, res);
-    res.setHeader("Content-Type", "application/pdf");
+    res.setHeader(
+      "Content-Type",
+      upstreamCt && !upstreamCt.includes("octet-stream") ? upstreamCt : "application/pdf",
+    );
     res.setHeader("Cache-Control", "public, max-age=3600");
     if (download) {
       res.setHeader("Content-Disposition", `attachment; filename="${encodeURIComponent(safeFilename)}"`);
     } else {
       res.setHeader("Content-Disposition", `inline; filename="${encodeURIComponent(safeFilename)}"`);
     }
-
-    const contentLength = upstream.headers.get("content-length");
-    if (contentLength) {
-      res.setHeader("Content-Length", contentLength);
-    }
-
-    res.status(upstream.status);
-
-    const buf = await upstream.arrayBuffer();
-    res.end(Buffer.from(buf));
+    res.setHeader("Content-Length", String(buf.length));
+    res.status(200).end(buf);
   } catch (err) {
     req.log.error({ err }, "pdf proxy fetch failed");
     res.status(502).json({ error: "Upstream fetch failed" });
@@ -1904,6 +2429,7 @@ proxyRouter.get("/proxy", async (req, res) => {
     parsed.hostname.includes("pwmarco") ||
     parsed.pathname.includes("/recorded-stream/") ||
     parsed.pathname.includes("/api/ls/") ||
+    parsed.pathname.includes("/api/lm/") ||
     parsed.pathname.includes("/api/media/");
 
   applySiteCors(req, res);
@@ -1917,6 +2443,81 @@ proxyRouter.get("/proxy", async (req, res) => {
       effectiveCookie = await getPwMarcoGuestCookie();
       if (effectiveCookie) latestPwMarcoCookie = effectiveCookie;
     }
+
+    const lowerPath = parsed.pathname.toLowerCase();
+    const isLmResource = parsed.pathname.includes("/api/lm/") && !lowerPath.endsWith(".m3u8");
+    const isDashManifestPath = lowerPath.endsWith(".mpd") || lowerPath.endsWith(".xml");
+    const isDashSegPath = parsed.pathname.includes("/api/ls/") && lowerPath.endsWith(".mp4");
+    const isHlsManifestPath = lowerPath.endsWith(".m3u8");
+
+    // 1. Serve from prefetched/in-flight media cache for instant sub-10ms response
+    const cachedMedia = getMediaCache(parsed.href);
+    if (cachedMedia) {
+      if (isDashManifestPath) {
+        const mpdText = cachedMedia.body.toString("utf8");
+        const rawNoQuery = rawUrl.split("?")[0];
+        const basePath = rawNoQuery.substring(0, rawNoQuery.lastIndexOf("/") + 1);
+        res.status(200);
+        res.setHeader("Content-Type", "application/dash+xml");
+        res.setHeader("Cache-Control", "no-store");
+        res.end(injectBaseUrl(mpdText, basePath));
+        return;
+      }
+      if (isHlsManifestPath) {
+        const m3u8Text = cachedMedia.body.toString("utf8");
+        res.status(200);
+        res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
+        res.setHeader("Cache-Control", "no-store");
+        res.end(rewriteM3u8Manifest(m3u8Text, parsed.href, effectiveCookie));
+        return;
+      }
+      if (isDashSegPath) {
+        prewarmNextDashSegments(parsed.href, effectiveCookie);
+      } else if (isLmResource) {
+        prewarmNextSegments(parsed.href, 2);
+      }
+      const rangeHeader = req.headers.range;
+      if (rangeHeader) {
+        const m = rangeHeader.match(/bytes=(\d+)-(\d*)/);
+        if (m) {
+          const total = cachedMedia.body.length;
+          const start = Math.min(Number(m[1]), total - 1);
+          const end = m[2] ? Math.min(Number(m[2]), total - 1) : total - 1;
+          const slice = cachedMedia.body.subarray(start, end + 1);
+          res.status(206);
+          res.setHeader("Content-Type", cachedMedia.contentType || "video/mp2t");
+          res.setHeader("Accept-Ranges", "bytes");
+          res.setHeader("Content-Range", `bytes ${start}-${end}/${total}`);
+          res.setHeader("Content-Length", String(slice.length));
+          res.end(slice);
+          return;
+        }
+      }
+      res.status(200);
+      res.setHeader("Content-Type", cachedMedia.contentType || "video/mp2t");
+      res.setHeader("Accept-Ranges", "bytes");
+      res.setHeader("Content-Length", String(cachedMedia.body.length));
+      res.end(cachedMedia.body);
+      return;
+    }
+
+    // Coalesce onto an already in-flight segment prefetch instead of paying a second cold TTFB
+    const inflightMedia = MEDIA_INFLIGHT.get(parsed.href);
+    if (inflightMedia && !isHlsManifestPath && !isDashManifestPath) {
+      const awaited = await inflightMedia;
+      if (awaited) {
+        if (isDashSegPath) {
+          prewarmNextDashSegments(parsed.href, effectiveCookie);
+        }
+        res.status(200);
+        res.setHeader("Content-Type", awaited.contentType || "video/mp2t");
+        res.setHeader("Accept-Ranges", "bytes");
+        res.setHeader("Content-Length", String(awaited.body.length));
+        res.end(awaited.body);
+        return;
+      }
+    }
+
     const isSignedCf =
       rawUrl.includes("cloudfront.net") &&
       (rawUrl.includes("Signature=") || rawUrl.includes("Policy="));
@@ -1936,12 +2537,14 @@ proxyRouter.get("/proxy", async (req, res) => {
           ? [CDN_HEADER_VARIANTS[2], CDN_HEADER_VARIANTS[0], CDN_HEADER_VARIANTS[1], CDN_HEADER_VARIANTS[3]]
           : CDN_HEADER_VARIANTS;
 
+    const fetchTimeoutMs = isPwMarcoTarget ? 45_000 : 25_000;
     const fetchWithVariant = async (baseHeaders: Record<string, string>) => {
       const headers: Record<string, string> = { ...baseHeaders };
-      if (req.headers.range) {
+      // Note: pwmarco /api/lm/ segments return 502 on Range requests — always fetch full segment cleanly
+      if (req.headers.range && !isLmResource) {
         headers["Range"] = req.headers.range;
       }
-      return fetch(rawUrl, { headers, signal: AbortSignal.timeout(8500) });
+      return fetch(rawUrl, { headers, signal: AbortSignal.timeout(fetchTimeoutMs) });
     };
 
     let upstream: Response | null = null;
@@ -1973,8 +2576,8 @@ proxyRouter.get("/proxy", async (req, res) => {
     }
     if (!upstream) {
       const headers: Record<string, string> = {};
-      if (req.headers.range) headers["Range"] = req.headers.range;
-      upstream = await fetch(rawUrl, { headers, signal: AbortSignal.timeout(8500) });
+      if (req.headers.range && !isLmResource) headers["Range"] = req.headers.range;
+      upstream = await fetch(rawUrl, { headers, signal: AbortSignal.timeout(fetchTimeoutMs) });
     }
 
     const upstreamCookie = extractCookieHeader(upstream.headers);
@@ -1984,7 +2587,6 @@ proxyRouter.get("/proxy", async (req, res) => {
 
     const contentType = upstream.headers.get("content-type") || "";
     const lowerCT = contentType.toLowerCase();
-    const lowerPath = parsed.pathname.toLowerCase();
     const isDashManifest =
       lowerPath.endsWith(".mpd") ||
       lowerPath.endsWith(".xml") ||
@@ -2006,11 +2608,34 @@ proxyRouter.get("/proxy", async (req, res) => {
 
     if (upstream.status < 300 && isHlsManifest) {
       const m3u8Text = await upstream.text();
+      const segs = extractM3u8Segments(m3u8Text, parsed.href);
+      if (segs.length > 0) {
+        MANIFEST_SEGMENTS_INDEX.set(parsed.href, {
+          orderedSegments: segs,
+          cookie: effectiveCookie,
+          expiresAt: Date.now() + 10 * 60_000,
+        });
+        for (const s of segs) SEGMENT_TO_MANIFEST.set(s, parsed.href);
+        if (!segs[0].toLowerCase().includes(".m3u8")) {
+          if (!getMediaCache(segs[0]) && !MEDIA_INFLIGHT.has(segs[0])) {
+            void prefetchBinaryAsset(segs[0], effectiveCookie);
+          }
+          if (segs[1] && !getMediaCache(segs[1]) && !MEDIA_INFLIGHT.has(segs[1])) {
+            void prefetchBinaryAsset(segs[1], effectiveCookie);
+          }
+        }
+      }
       res.status(upstream.status);
       res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
       res.setHeader("Cache-Control", "no-store");
       res.end(rewriteM3u8Manifest(m3u8Text, parsed.href, effectiveCookie));
       return;
+    }
+
+    if (upstream.status < 300 && isDashSegPath) {
+      prewarmNextDashSegments(parsed.href, effectiveCookie);
+    } else if (upstream.status < 300 && isHlsManifest && !isLmResource && parsed.pathname.includes("/api/lm/")) {
+      // /api/lm/ streams progressively via pipeWebStreamToResponse without holding 88s segments in RAM
     }
 
     res.status(upstream.status);
@@ -2730,6 +3355,9 @@ proxyRouter.all("/test-start", async (req, res) => {
     const batchId = String(input.batchId || "").trim();
     const testId = String(input.testId || "").trim();
     const scheduleId = String(input.scheduleId || "").trim();
+    const subjectId = String(input.subjectId || "").trim();
+    const cohortId = String(input.cohortId || "").trim();
+    const mappingId = String(input.mappingId || "").trim();
     const requestedSource = String(input.testSource || "").trim();
     const requestedType = String(input.type || "").trim();
     const forceRefresh = input.forceRefresh === "1" || input.forceRefresh === "true";
@@ -2765,11 +3393,24 @@ proxyRouter.all("/test-start", async (req, res) => {
       new Set([requestedType || "Start", "Start", "Resume", "Reattempt"]),
     );
 
+    // Start pwMarco lookup in parallel so DPP quizzes & unpurchased tests never stall waiting 20s+
+    const marcoPaperPromise = fetchPwMarcoTestPaper({
+      batchId,
+      testId,
+      scheduleId: scheduleId || undefined,
+      mappingId: mappingId || undefined,
+      subjectId: subjectId || undefined,
+      cohortId: cohortId || undefined,
+    }).catch(() => null);
+
     let lastErrorMessage = "Unable to start this test";
     let notPurchased = false;
 
     for (const backend of backends) {
+      let authDenied = false;
+      let backendNotPurchased = false;
       for (const testSource of sourceCandidates) {
+        if (authDenied || backendNotPurchased) break;
         let stopThisSource = false;
         for (const attemptType of typeCandidates) {
           if (stopThisSource) break;
@@ -2786,13 +3427,12 @@ proxyRouter.all("/test-start", async (req, res) => {
 
           try {
             const url = `${backend.baseUrl}/v3/test-service/tests/${encodeURIComponent(testId)}/start-test?${qs.toString()}`;
-            const { status, json } = await fetchJsonSafe(url, backend.headers(), undefined, 16000);
+            const { status, json } = await fetchJsonSafe(url, backend.headers(), undefined, 8000);
 
             if (status === 200 && json?.success && Array.isArray(json?.data?.sections)) {
               const startData = json.data;
-              const mappingId = startData?.testStudentMapping?._id || "";
+              const resolvedMappingId = startData?.testStudentMapping?._id || "";
 
-              // Extract inline solutions if PW already included them (e.g. DPP Quizzes)
               const inlineAnswers = extractAnswersFromSections(startData.sections);
               if (Object.keys(inlineAnswers).length > 0) {
                 TEST_ANSWER_CACHE.set(testId, {
@@ -2800,7 +3440,6 @@ proxyRouter.all("/test-start", async (req, res) => {
                   expiresAt: now + TEST_ANSWER_TTL_MS,
                 });
               } else {
-                // Opportunistically check if an earlier submitted attempt already has answer keys
                 void fetchAnswerKeyViaMyResult(backend, testId, batchId).then((mr) => {
                   if (mr && Object.keys(mr.answers).length > 0) {
                     TEST_ANSWER_CACHE.set(testId, {
@@ -2813,7 +3452,7 @@ proxyRouter.all("/test-start", async (req, res) => {
 
               TEST_PAPER_CACHE.set(cacheKey, {
                 data: startData,
-                mappingId,
+                mappingId: resolvedMappingId,
                 backendLabel: backend.label,
                 expiresAt: now + TEST_PAPER_TTL_MS,
               });
@@ -2835,8 +3474,12 @@ proxyRouter.all("/test-start", async (req, res) => {
             if (msg) lastErrorMessage = msg;
 
             const lower = msg.toLowerCase();
-            if (lower.includes("not purchased") || status === 401 || status === 403) {
-              if (lower.includes("not purchased")) notPurchased = true;
+            if (status === 401 || status === 403) {
+              authDenied = true;
+              stopThisSource = true;
+            } else if (lower.includes("not purchased")) {
+              notPurchased = true;
+              backendNotPurchased = true;
               stopThisSource = true;
             } else if (
               lower.includes("start state") ||
@@ -2849,50 +3492,50 @@ proxyRouter.all("/test-start", async (req, res) => {
             }
           } catch (err: any) {
             lastErrorMessage = err?.message || lastErrorMessage;
+            stopThisSource = true;
           }
         }
       }
 
-      // Fallback: if start-test failed (e.g. reattempt limit reached), try my-result -> preview-test
-      const mrFallback = await fetchAnswerKeyViaMyResult(backend, testId, batchId);
-      if (mrFallback?.previewData) {
-        const normalized = normalizePreviewToStartData(mrFallback.previewData);
-        if (normalized) {
-          if (Object.keys(mrFallback.answers).length > 0) {
-            TEST_ANSWER_CACHE.set(testId, {
-              answers: mrFallback.answers,
-              expiresAt: now + TEST_ANSWER_TTL_MS,
+      if (!authDenied && !backendNotPurchased) {
+        // Fallback: if start-test failed (e.g. reattempt limit reached), try my-result -> preview-test
+        const mrFallback = await fetchAnswerKeyViaMyResult(backend, testId, batchId);
+        if (mrFallback?.previewData) {
+          const normalized = normalizePreviewToStartData(mrFallback.previewData);
+          if (normalized) {
+            if (Object.keys(mrFallback.answers).length > 0) {
+              TEST_ANSWER_CACHE.set(testId, {
+                answers: mrFallback.answers,
+                expiresAt: now + TEST_ANSWER_TTL_MS,
+              });
+            }
+            TEST_PAPER_CACHE.set(cacheKey, {
+              data: normalized,
+              backendLabel: backend.label,
+              expiresAt: now + TEST_PAPER_TTL_MS,
             });
+            applySiteCors(req, res);
+            res.setHeader("Cache-Control", "no-store");
+            res.json({
+              success: true,
+              hasAnswerKey: Object.keys(mrFallback.answers).length > 0,
+              data: normalized,
+            });
+            return;
           }
-          TEST_PAPER_CACHE.set(cacheKey, {
-            data: normalized,
-            backendLabel: backend.label,
-            expiresAt: now + TEST_PAPER_TTL_MS,
-          });
-          applySiteCors(req, res);
-          res.setHeader("Cache-Control", "no-store");
-          res.json({
-            success: true,
-            hasAnswerKey: Object.keys(mrFallback.answers).length > 0,
-            data: normalized,
-          });
-          return;
         }
       }
     }
 
-    // Fallback: web.pwmarco.xyz /api/tests/start & /api/tests/start-dpp
+    // Fallback: web.pwmarco.xyz /api/tests/start & /api/tests/start-dpp (already started in parallel!)
+    let marcoErrorStatus = 0;
     try {
-      const marcoPaper = await fetchPwMarcoTestPaper({
-        batchId,
-        testId,
-        scheduleId: scheduleId || undefined,
-        mappingId: input.mappingId ? String(input.mappingId) : undefined,
-      });
-      if (marcoPaper) {
-        if (Object.keys(marcoPaper.answers).length > 0) {
+      const marcoPaper = await marcoPaperPromise;
+      if (marcoPaper?.startData) {
+        const answers = marcoPaper.answers || {};
+        if (Object.keys(answers).length > 0) {
           TEST_ANSWER_CACHE.set(testId, {
-            answers: marcoPaper.answers,
+            answers,
             expiresAt: now + TEST_ANSWER_TTL_MS,
           });
         }
@@ -2906,11 +3549,13 @@ proxyRouter.all("/test-start", async (req, res) => {
         res.setHeader("Cache-Control", "no-store");
         res.json({
           success: true,
-          hasAnswerKey: Object.keys(marcoPaper.answers).length > 0,
+          hasAnswerKey: Object.keys(answers).length > 0,
           data: marcoPaper.startData,
         });
         return;
       }
+      if (marcoPaper?.errorStatus) marcoErrorStatus = marcoPaper.errorStatus;
+      if (marcoPaper?.errorMessage) lastErrorMessage = marcoPaper.errorMessage;
     } catch {
       // fall through to unavailable info
     }
@@ -2925,13 +3570,13 @@ proxyRouter.all("/test-start", async (req, res) => {
           `${primaryProxy.baseUrl}/v3/test-service/tests/${encodeURIComponent(testId)}/details?batchId=${encodeURIComponent(batchId)}`,
           primaryProxy.headers(),
           undefined,
-          6000,
+          5000,
         ),
         fetchJsonSafe(
           `${primaryProxy.baseUrl}/v3/test-service/tests/${encodeURIComponent(testId)}/instructions?batchId=${encodeURIComponent(batchId)}`,
           primaryProxy.headers(),
           undefined,
-          6000,
+          5000,
         ),
       ]);
       if (detRes.status === "fulfilled" && detRes.value.status === 200) {
@@ -2942,10 +3587,11 @@ proxyRouter.all("/test-start", async (req, res) => {
       }
     }
 
+    const isUpstreamTransient = marcoErrorStatus >= 500;
     applySiteCors(req, res);
-    res.status(notPurchased ? 403 : 400).json({
+    res.status(isUpstreamTransient ? 502 : notPurchased ? 403 : 400).json({
       success: false,
-      code: notPurchased ? "NOT_PURCHASED" : "TEST_UNAVAILABLE",
+      code: isUpstreamTransient ? "UPSTREAM_502" : notPurchased ? "NOT_PURCHASED" : "TEST_UNAVAILABLE",
       error: lastErrorMessage,
       details,
       instructions,
@@ -2964,6 +3610,9 @@ proxyRouter.post("/test-submit", async (req, res) => {
     const batchId = String(body.batchId || "").trim();
     const testId = String(body.testId || "").trim();
     const mappingId = String(body.mappingId || "").trim();
+    const scheduleId = String(body.scheduleId || "").trim();
+    const subjectId = String(body.subjectId || "").trim();
+    const cohortId = String(body.cohortId || "").trim();
 
     if (!batchId || !testId) {
       res.status(400).json({ success: false, error: "batchId and testId are required" });
@@ -3032,6 +3681,29 @@ proxyRouter.post("/test-submit", async (req, res) => {
           // try next backend
         }
       }
+    }
+
+    // 3. Fallback: extract answer key from pwMarco paper if cache expired
+    try {
+      const marcoPaper = await fetchPwMarcoTestPaper({
+        batchId,
+        testId,
+        scheduleId: scheduleId || undefined,
+        mappingId: mappingId || undefined,
+        subjectId: subjectId || undefined,
+        cohortId: cohortId || undefined,
+      });
+      if (marcoPaper?.answers && Object.keys(marcoPaper.answers).length > 0) {
+        TEST_ANSWER_CACHE.set(testId, {
+          answers: marcoPaper.answers,
+          expiresAt: Date.now() + TEST_ANSWER_TTL_MS,
+        });
+        applySiteCors(req, res);
+        res.json({ success: true, answerKey: marcoPaper.answers });
+        return;
+      }
+    } catch {
+      // ignore fallback error
     }
 
     applySiteCors(req, res);

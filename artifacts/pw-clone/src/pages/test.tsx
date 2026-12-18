@@ -8,6 +8,8 @@ export default function TestPage() {
     return {
       batchId: sp.get("batchId") || "",
       testId: sp.get("testId") || "",
+      cohortId: sp.get("cohortId") || "",
+      mappingId: sp.get("mappingId") || "",
       testSource: sp.get("testSource") || "BATCH_TEST_SERIES",
       tag: sp.get("tag") || "Start",
       title: sp.get("title") || "Mock Test",
@@ -24,6 +26,8 @@ export default function TestPage() {
     <TestRunner
       batchId={params.batchId}
       testId={params.testId}
+      cohortId={params.cohortId}
+      mappingId={params.mappingId}
       testSource={params.testSource}
       initialTag={params.tag}
       title={params.title}

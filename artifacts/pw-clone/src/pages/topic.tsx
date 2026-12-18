@@ -8,12 +8,14 @@ import {
   useTopics,
   useDppList,
   getPdfUrl,
+  isValidPdfUrl,
   ContentType,
   ContentItem,
   DppQuizItem,
   Topic as TopicType,
 } from "@/hooks/usePWApi";
 import { Layout } from "@/components/layout";
+import { PdfViewerModal } from "@/components/PdfViewerModal";
 import { Link, useParams, useLocation } from "wouter";
 import { motion, AnimatePresence } from "framer-motion";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -57,12 +59,40 @@ function getVideoThumb(vid: any): string | null {
   return null;
 }
 
+const prefetchedLectureKeys = new Set<string>();
+
+function prefetchLectureStream(
+  batchId: string,
+  subjectId: string,
+  childId: string,
+  title?: string,
+) {
+  if (!batchId || !childId) return;
+  const key = `${batchId}:${subjectId}:${childId}`;
+  if (prefetchedLectureKeys.has(key)) return;
+  prefetchedLectureKeys.add(key);
+
+  const qs = new URLSearchParams({
+    batchId,
+    subjectId: subjectId || "",
+    childId,
+    lectureId: childId,
+    scheduleId: childId,
+  });
+  if (title) qs.set("title", title);
+  fetch(apiUrl(`/prefetch-stream?${qs.toString()}`), {
+    method: "POST",
+    keepalive: true,
+  }).catch(() => {});
+}
+
 interface NoteItemProps {
   batchId: string;
   subjectId: string;
   content: ContentItem;
   contentType: ContentType;
   baseIndex: number;
+  onOpenPdf: (url: string, title: string) => void;
 }
 
 interface ExtractedPdf {
@@ -172,30 +202,35 @@ async function resolveSchedulePdfUrl(
   subjectId: string,
   contentId: string,
   homeworkId: string | undefined,
+  attachmentId: string | undefined,
   isDpp: boolean,
   index: number,
   fallbackUrl: string,
 ): Promise<string> {
-  let finalUrl =
-    fallbackUrl &&
-    (fallbackUrl.includes(".pdf") ||
-      fallbackUrl.includes(".doc") ||
-      fallbackUrl.startsWith("http"))
-      ? fallbackUrl
-      : "";
+  let finalUrl = isValidPdfUrl(fallbackUrl) ? fallbackUrl : "";
 
   if (!finalUrl) {
     try {
-      const res = await fetch(
-        apiUrl(
-          `/GetPdf?BatchId=${encodeURIComponent(batchId)}&SubjectId=${encodeURIComponent(subjectId)}&PdfId=${encodeURIComponent(contentId)}&HomeworkId=${encodeURIComponent(homeworkId || "")}`,
-        ),
-      );
+      const qs = new URLSearchParams({
+        BatchId: batchId,
+        SubjectId: subjectId,
+        PdfId: contentId,
+        HomeworkId: homeworkId || "",
+      });
+      if (attachmentId) qs.set("AttachmentId", attachmentId);
+      const res = await fetch(apiUrl(`/GetPdf?${qs.toString()}`), {
+        signal: AbortSignal.timeout(9000),
+      });
       if (res.ok) {
         const json = await res.json();
         const d = json.data;
-        if (d && d.key) {
-          finalUrl = d.fullUrl || (d.baseUrl || "https://static.pw.live/") + d.key;
+        const candidate =
+          d?.fullUrl ||
+          (d?.key && d.key !== "undefined" && d.key !== "null"
+            ? (d.baseUrl || "https://static.pw.live/") + d.key
+            : "");
+        if (isValidPdfUrl(candidate)) {
+          finalUrl = candidate;
         }
       }
     } catch (err) {
@@ -207,31 +242,40 @@ async function resolveSchedulePdfUrl(
     try {
       const res = await fetch(
         `${PW_API}/v1/batches/${batchId}/subject/${subjectId}/schedule/${contentId}/schedule-details`,
+        { signal: AbortSignal.timeout(7000) },
       );
       if (res.ok) {
         const json = await res.json();
         const schedData = json.data;
 
         const urls: string[] = [];
-        const extractAtts = (atts: any[]) => {
+        let matchedById = "";
+        const extractAtts = (atts: any[], hwId?: string) => {
           if (!atts) return;
           atts.forEach((att) => {
             const u = getPdfUrl(att);
-            if (u && (u.includes(".pdf") || u.includes(".doc") || u.startsWith("http"))) {
+            if (u && isValidPdfUrl(u)) {
               urls.push(u);
+              if (
+                !matchedById &&
+                ((attachmentId && att?._id === attachmentId) ||
+                  (homeworkId && (hwId === homeworkId || att?._id === homeworkId)))
+              ) {
+                matchedById = u;
+              }
             }
           });
         };
 
         if (isDpp) {
           if (schedData?.dpp?.homeworkIds) {
-            schedData.dpp.homeworkIds.forEach((hw: any) => extractAtts(hw.attachmentIds));
+            schedData.dpp.homeworkIds.forEach((hw: any) => extractAtts(hw.attachmentIds, hw?._id));
           } else if (schedData?.homeworkIds) {
-            schedData.homeworkIds.forEach((hw: any) => extractAtts(hw.attachmentIds));
+            schedData.homeworkIds.forEach((hw: any) => extractAtts(hw.attachmentIds, hw?._id));
           }
         } else {
           if (schedData?.homeworkIds) {
-            schedData.homeworkIds.forEach((hw: any) => extractAtts(hw.attachmentIds));
+            schedData.homeworkIds.forEach((hw: any) => extractAtts(hw.attachmentIds, hw?._id));
           }
           if (schedData?.attachmentIds) {
             extractAtts(schedData.attachmentIds);
@@ -239,11 +283,13 @@ async function resolveSchedulePdfUrl(
         }
         if (schedData?.urls) {
           schedData.urls.forEach((u: any) => {
-            if (u.url) urls.push(u.url);
+            if (u?.url && isValidPdfUrl(u.url)) urls.push(u.url);
           });
         }
 
-        if (urls[index]) {
+        if (matchedById) {
+          finalUrl = matchedById;
+        } else if (urls[index]) {
           finalUrl = urls[index];
         } else if (urls.length > 0 && !finalUrl) {
           finalUrl = urls[0];
@@ -262,17 +308,23 @@ function OpenPdfButton({
   subjectId,
   contentId,
   homeworkId,
+  attachmentId,
+  title,
   isDpp,
   index,
   fallbackUrl,
+  onOpenPdf,
 }: {
   batchId: string;
   subjectId: string;
   contentId: string;
   homeworkId?: string;
+  attachmentId?: string;
+  title: string;
   isDpp: boolean;
   index: number;
   fallbackUrl: string;
+  onOpenPdf: (url: string, docTitle: string) => void;
 }) {
   const [loading, setLoading] = useState(false);
   const { toast } = useToast();
@@ -281,11 +333,6 @@ function OpenPdfButton({
   const handleOpen = async () => {
     if (!ensureAccessOrRedirect()) return;
 
-    const newTab = window.open("", "_blank");
-    if (newTab) {
-      newTab.opener = null;
-    }
-
     setLoading(true);
     try {
       const finalUrl = await resolveSchedulePdfUrl(
@@ -293,35 +340,27 @@ function OpenPdfButton({
         subjectId,
         contentId,
         homeworkId,
+        attachmentId,
         isDpp,
         index,
         fallbackUrl,
       );
 
-      if (
-        finalUrl &&
-        (finalUrl.includes(".pdf") || finalUrl.includes(".doc") || finalUrl.startsWith("http"))
-      ) {
+      if (finalUrl && isValidPdfUrl(finalUrl)) {
         addStudyXp(1);
-        if (newTab) {
-          newTab.location.href = finalUrl;
-        } else {
-          window.open(finalUrl, "_blank", "noopener,noreferrer");
-        }
+        onOpenPdf(finalUrl, title);
       } else {
-        if (newTab) newTab.close();
         toast({
           title: "Document Not Found",
-          description: "PW server par iss lecture ki PDF file / key upload nahi ki gayi hai.",
+          description: "This DPP or Notes PDF is not available on the server yet.",
           variant: "destructive",
         });
       }
     } catch (err) {
-      if (newTab) newTab.close();
       console.error(err);
       toast({
         title: "Error",
-        description: "Document open karte waqt error aaya.",
+        description: "Unable to open this PDF document.",
         variant: "destructive",
       });
     } finally {
@@ -342,7 +381,7 @@ function OpenPdfButton({
   );
 }
 
-function NoteItem({ batchId, subjectId, content, contentType, baseIndex }: NoteItemProps) {
+function NoteItem({ batchId, subjectId, content, contentType, baseIndex, onOpenPdf }: NoteItemProps) {
   const { toggle, isCompleted } = useCompletedItems();
   const isDpp = contentType === "DppNotes";
 
@@ -352,7 +391,7 @@ function NoteItem({ batchId, subjectId, content, contentType, baseIndex }: NoteI
 
   return (
     <>
-      {pdfs.map(({ title, url, homeworkId }, i) => {
+      {pdfs.map(({ title, url, homeworkId, attachmentId }, i) => {
         const itemId = dppItemId(i);
         const done = contentType === "DppNotes" && isCompleted(itemId);
         return (
@@ -414,9 +453,12 @@ function NoteItem({ batchId, subjectId, content, contentType, baseIndex }: NoteI
                 subjectId={subjectId}
                 contentId={content._id}
                 homeworkId={homeworkId}
+                attachmentId={attachmentId}
+                title={title}
                 isDpp={isDpp}
                 index={i}
                 fallbackUrl={url || ""}
+                onOpenPdf={onOpenPdf}
               />
             </div>
           </motion.div>
@@ -436,7 +478,13 @@ interface TabContentProps {
 }
 
 /* ── Notes: sequential page-walker (no Download All one-click zip) ── */
-function NotesTabContent({ batchId, subjectId, topicId, contentType }: TabContentProps) {
+function NotesTabContent({
+  batchId,
+  subjectId,
+  topicId,
+  contentType,
+  onOpenPdf,
+}: TabContentProps & { onOpenPdf: (url: string, title: string) => void }) {
   const [fetchPage, setFetchPage] = useState(1);
   const [allItems, setAllItems] = useState<ContentItem[]>([]);
   const [done, setDone] = useState(false);
@@ -521,6 +569,7 @@ function NotesTabContent({ batchId, subjectId, topicId, contentType }: TabConten
           content={content}
           contentType={contentType}
           baseIndex={index}
+          onOpenPdf={onOpenPdf}
         />
       ))}
       {isFetchingMore && (
@@ -541,6 +590,7 @@ function LectureRowCard({
   subjectId,
   topicId,
   onSwitchTab,
+  onOpenPdf,
 }: {
   content: ContentItem;
   index: number;
@@ -548,16 +598,18 @@ function LectureRowCard({
   subjectId: string;
   topicId: string;
   onSwitchTab: (tab: TabKey) => void;
+  onOpenPdf: (url: string, title: string) => void;
 }) {
   const { toggle, isCompleted } = useCompletedItems();
   const { ensureAccessOrRedirect } = useVerifiedAccess();
+  const { toast } = useToast();
   const [loadingKind, setLoadingKind] = useState<"notes" | "dpp" | null>(null);
 
   const vid = content.videoDetails;
   const thumb = getVideoThumb(vid);
   const dur = vid?.duration ? String(vid.duration) : "";
   const title = vid?.name ?? content.topic ?? "Lecture Video";
-  const videoTypeParam = (vid as any)?.videoType || (vid as any)?.urlType || "";
+  const videoTypeParam = (vid as any)?.videoType || (vid as any)?.urlType || (content as any)?.urlType || "";
   const watchUrl = `/watch?batchId=${encodeURIComponent(batchId)}&subjectId=${encodeURIComponent(subjectId)}&childId=${encodeURIComponent(content._id)}&title=${encodeURIComponent(title)}${thumb ? `&poster=${encodeURIComponent(thumb)}` : ""}${videoTypeParam ? `&videoType=${encodeURIComponent(String(videoTypeParam))}` : ""}`;
   const done = isCompleted(content._id);
 
@@ -585,9 +637,6 @@ function LectureRowCard({
     if (!ensureAccessOrRedirect()) return;
     if (loadingKind) return;
 
-    const newTab = window.open("", "_blank");
-    if (newTab) newTab.opener = null;
-
     setLoadingKind(kind);
     try {
       const pdfs = getPdfsFromContent(content, kind === "dpp");
@@ -597,24 +646,23 @@ function LectureRowCard({
         subjectId,
         content._id,
         first?.homeworkId,
+        first?.attachmentId,
         kind === "dpp",
         0,
         first?.url || "",
       );
 
-      if (
-        finalUrl &&
-        (finalUrl.includes(".pdf") || finalUrl.includes(".doc") || finalUrl.startsWith("http"))
-      ) {
+      if (finalUrl && isValidPdfUrl(finalUrl)) {
         addStudyXp(1);
-        if (newTab) newTab.location.href = finalUrl;
-        else window.open(finalUrl, "_blank", "noopener,noreferrer");
+        onOpenPdf(finalUrl, first?.title || `${title} - ${kind === "dpp" ? "DPP" : "Notes"}`);
       } else {
-        if (newTab) newTab.close();
+        toast({
+          title: kind === "dpp" ? "DPP Not Available" : "Notes Not Available",
+          description: `Opening ${kind === "dpp" ? "DPP Notes" : "Notes"} tab to check all documents.`,
+        });
         onSwitchTab(kind === "dpp" ? "DppNotes" : "notes");
       }
     } catch {
-      if (newTab) newTab.close();
       onSwitchTab(kind === "dpp" ? "DppNotes" : "notes");
     } finally {
       setLoadingKind(null);
@@ -626,6 +674,9 @@ function LectureRowCard({
       initial={{ opacity: 0, y: 10 }}
       animate={{ opacity: 1, y: 0 }}
       transition={{ duration: 0.18, delay: Math.min(index * 0.025, 0.25) }}
+      onMouseEnter={() => prefetchLectureStream(batchId, subjectId, content._id, title)}
+      onPointerDown={() => prefetchLectureStream(batchId, subjectId, content._id, title)}
+      onFocus={() => prefetchLectureStream(batchId, subjectId, content._id, title)}
       className={`group flex items-center gap-3 sm:gap-4 p-3 sm:p-4 rounded-[18px] bg-card border transition-all duration-150 ${
         done
           ? "border-green-500/40"
@@ -763,13 +814,31 @@ function VideosTabContent({
   topicId,
   contentType,
   onSwitchTab,
-}: TabContentProps & { onSwitchTab: (tab: TabKey) => void }) {
+  onOpenPdf,
+}: TabContentProps & {
+  onSwitchTab: (tab: TabKey) => void;
+  onOpenPdf: (url: string, title: string) => void;
+}) {
   const { data, isLoading, isError, refetch } = useAllTopicContents(
     batchId,
     subjectId,
     topicId,
     contentType,
   );
+
+  const items = useMemo(
+    () => (Array.isArray(data?.data) ? data.data.filter(Boolean) : []),
+    [data],
+  );
+
+  // Warm the first two lectures in the background so clicking Play starts within 5s
+  useEffect(() => {
+    if (items.length === 0) return;
+    items.slice(0, 2).forEach((item) => {
+      const title = item.videoDetails?.name ?? item.topic ?? "Lecture Video";
+      prefetchLectureStream(batchId, subjectId, item._id, title);
+    });
+  }, [batchId, subjectId, items]);
 
   if (isLoading) {
     return (
@@ -807,8 +876,6 @@ function VideosTabContent({
     );
   }
 
-  const items = Array.isArray(data?.data) ? data.data.filter(Boolean) : [];
-
   if (items.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center py-16 text-center text-muted-foreground bg-card rounded-[18px] border border-border/60 mt-4">
@@ -829,6 +896,7 @@ function VideosTabContent({
           subjectId={subjectId}
           topicId={topicId}
           onSwitchTab={onSwitchTab}
+          onOpenPdf={onOpenPdf}
         />
       ))}
     </div>
@@ -840,10 +908,12 @@ function DppQuizTabContent({
   batchId,
   subjectId,
   topicId,
+  cohortId = "",
 }: {
   batchId: string;
   subjectId: string;
   topicId: string;
+  cohortId?: string;
 }) {
   const { data, isLoading, isError, refetch } = useDppList(batchId, subjectId, topicId);
   const { ensureAccessOrRedirect } = useVerifiedAccess();
@@ -889,12 +959,15 @@ function DppQuizTabContent({
     if (!test?._id) return;
     const params = new URLSearchParams({
       batchId,
+      subjectId,
       scheduleId: details.scheduleId || item._id,
       testId: test._id,
+      mappingId: item._id || "",
       tag: details.tag || "Start",
       isFreeTest: String(Boolean(details.isFree)),
       title: test.name || "DPP Quiz",
     });
+    if (cohortId) params.set("cohortId", cohortId);
     setLocation(`/dpp-quiz?${params.toString()}`);
   };
 
@@ -965,6 +1038,7 @@ export default function Topic() {
     topicId: string;
   }>();
   const [activeTab, setActiveTab] = useState<TabKey>("videos");
+  const [activePdf, setActivePdf] = useState<{ url: string; title: string } | null>(null);
 
   const sp = new URLSearchParams(window.location.search);
   const fromMix = sp.get("fromMix") ?? "";
@@ -1101,12 +1175,14 @@ export default function Topic() {
               topicId={topicId!}
               contentType="videos"
               onSwitchTab={setActiveTab}
+              onOpenPdf={(url, title) => setActivePdf({ url, title })}
             />
           ) : activeTab === "DppQuiz" ? (
             <DppQuizTabContent
               batchId={batchId!}
               subjectId={subjectId!}
               topicId={topicId!}
+              cohortId={(batchData?.data as any)?.cohortId || ""}
             />
           ) : (
             <NotesTabContent
@@ -1114,10 +1190,18 @@ export default function Topic() {
               subjectId={subjectId!}
               topicId={topicId!}
               contentType={activeTab}
+              onOpenPdf={(url, title) => setActivePdf({ url, title })}
             />
           )}
         </motion.div>
       </AnimatePresence>
+
+      <PdfViewerModal
+        open={Boolean(activePdf)}
+        url={activePdf?.url || null}
+        title={activePdf?.title}
+        onClose={() => setActivePdf(null)}
+      />
     </Layout>
   );
 }
