@@ -3,17 +3,102 @@ import { RefreshCw } from "lucide-react";
 import { NetworkPing } from "@/components/NetworkPing";
 import { buildVideoProxyUrl, isAlreadyProxiedUrl, refreshVideoProxyUrl } from "@/lib/videoProxyStore";
 
-function proxyLiveUrl(u: string): string {
+function unwrapProxyUrl(u: string): string {
+  if (!u || !isAlreadyProxiedUrl(u)) return u;
+  try {
+    const parsed = new URL(u, typeof window !== "undefined" ? window.location.origin : "http://localhost");
+    const target = parsed.searchParams.get("url");
+    if (target) return target;
+  } catch {}
+  return u;
+}
+
+function getLiveTokenPrefix(rawUrl: string): string {
+  const clean = unwrapProxyUrl(rawUrl).split("?")[0];
+  const lsMatch = clean.match(/^(https?:\/\/[^/]+\/api\/ls\/[^/]+\/)/i);
+  if (lsMatch?.[1]) return lsMatch[1];
+  const recMatch = clean.match(/^(https?:\/\/[^/]+\/recorded-stream\/[^/]+\/)/i);
+  if (recMatch?.[1]) return recMatch[1];
+  const lastSlash = clean.lastIndexOf("/");
+  return lastSlash > 0 ? clean.slice(0, lastSlash + 1) : clean;
+}
+
+function rewriteLiveTokenPrefix(rawUrl: string, fromPrefix: string, toPrefix: string): string {
+  if (!fromPrefix || !toPrefix || fromPrefix === toPrefix) return rawUrl;
+  if (rawUrl.startsWith(fromPrefix)) {
+    return toPrefix + rawUrl.slice(fromPrefix.length);
+  }
+  if (rawUrl.includes("/api/ls/") && toPrefix.includes("/api/ls/")) {
+    return rawUrl.replace(/https?:\/\/[^/]+\/api\/ls\/[^/]+\//i, toPrefix);
+  }
+  return rawUrl;
+}
+
+function computeLiveRefreshDelayMs(
+  rawUrl: string,
+  meta?: LiveStreamTimingMeta,
+): number | null {
+  const now = Date.now();
+  const isExpiring =
+    rawUrl.includes("/api/ls/") ||
+    rawUrl.includes("/recorded-stream/") ||
+    rawUrl.includes("Signature=") ||
+    rawUrl.includes("Policy=") ||
+    rawUrl.includes("Expires=");
+
+  let expiresInMs: number | null =
+    typeof meta?.expiresInMs === "number" && Number.isFinite(meta.expiresInMs) && meta.expiresInMs > 0
+      ? meta.expiresInMs
+      : null;
+
+  if (expiresInMs === null && typeof meta?.signatureExpireAt === "number" && meta.signatureExpireAt > 1_000_000_000) {
+    const expMs = meta.signatureExpireAt < 1e12 ? meta.signatureExpireAt * 1000 : meta.signatureExpireAt;
+    const serverNow = typeof meta.serverNow === "number" && meta.serverNow > 1_000_000_000
+      ? (meta.serverNow < 1e12 ? meta.serverNow * 1000 : meta.serverNow)
+      : now;
+    const skew = now - serverNow;
+    expiresInMs = Math.max(0, expMs + skew - now);
+  }
+
+  if (expiresInMs === null && typeof meta?.expiresAt === "number" && meta.expiresAt > 1_000_000_000) {
+    const expMs = meta.expiresAt < 1e12 ? meta.expiresAt * 1000 : meta.expiresAt;
+    expiresInMs = Math.max(0, expMs - now);
+  }
+
+  if (expiresInMs === null && isExpiring) {
+    expiresInMs = rawUrl.includes("/api/ls/") ? 95_000 : 120_000;
+  }
+
+  if (expiresInMs === null) return null;
+
+  if (typeof meta?.refreshInMs === "number" && Number.isFinite(meta.refreshInMs) && meta.refreshInMs > 5_000) {
+    return Math.min(meta.refreshInMs, Math.max(15_000, expiresInMs - 22_000));
+  }
+
+  return expiresInMs <= 5 * 60_000
+    ? Math.max(15_000, Math.min(75_000, expiresInMs - 28_000))
+    : Math.max(45_000, expiresInMs - 60_000);
+}
+
+function proxyLiveUrl(u: string, sessionCookie?: string): string {
   if (!u || isAlreadyProxiedUrl(u)) return u;
-  if (
+  const needsProxy =
     u.includes("cloudfront.net") ||
     u.includes("pwmarco") ||
     u.includes("/api/ls/") ||
-    u.includes("/recorded-stream/")
+    u.includes("/api/lm/") ||
+    u.includes("/recorded-stream/") ||
+    u.includes("streamvideo.co.in");
+  if (!needsProxy) return u;
+  const proxied = buildVideoProxyUrl(u);
+  if (
+    sessionCookie &&
+    (u.includes("pwmarco") || u.includes("/api/ls/") || u.includes("/api/lm/") || u.includes("/recorded-stream/")) &&
+    !proxied.includes("ck=")
   ) {
-    return buildVideoProxyUrl(u);
+    return `${proxied}${proxied.includes("?") ? "&" : "?"}ck=${encodeURIComponent(sessionCookie)}`;
   }
-  return u;
+  return proxied;
 }
 
 const ACCENT = "#e53935";       // red accent for LIVE
@@ -110,6 +195,23 @@ const SPEEDS = [0.5, 0.75, 1, 1.25, 1.5, 2];
 
 interface QualityTrack { height: number; bandwidth: number; raw: any }
 
+export interface LiveStreamTimingMeta {
+  expiresAt?: number | null;
+  expiresInMs?: number | null;
+  refreshInMs?: number | null;
+  signatureExpireAt?: number | null;
+  signatureRefreshAt?: number | null;
+  serverNow?: number | null;
+}
+
+export interface LiveStreamRefreshResult {
+  streamUrl: string;
+  clearKeys?: Record<string, string>;
+  format?: string;
+  sessionCookie?: string;
+  timingMeta?: LiveStreamTimingMeta;
+}
+
 export interface LivePlayerProps {
   /** Direct HLS (.m3u8) or DASH (.mpd) URL for the live stream */
   streamUrl: string;
@@ -119,6 +221,14 @@ export interface LivePlayerProps {
   title?: string;
   /** ClearKey DRM keys: Record<hexKID, hexKey> */
   clearKeys?: Record<string, string>;
+  /** Explicit container format ("hls" | "dash") */
+  format?: string;
+  /** Optional upstream session cookie forwarded to /api/proxy */
+  sessionCookie?: string;
+  /** Optional token expiry metadata for proactive live refresh */
+  timingMeta?: LiveStreamTimingMeta;
+  /** Callback to fetch a fresh signed live URL before expiry or on error */
+  onRefreshStream?: (forceRefresh?: boolean) => Promise<LiveStreamRefreshResult | null>;
   /** Called when user taps the back button */
   onBack?: () => void;
 }
@@ -131,6 +241,10 @@ export function LivePlayer({
   poster,
   title = "",
   clearKeys = {},
+  format,
+  sessionCookie,
+  timingMeta,
+  onRefreshStream,
   onBack,
 }: LivePlayerProps) {
   const videoRef      = useRef<HTMLVideoElement>(null);
@@ -142,8 +256,39 @@ export function LivePlayer({
   const touchSeekRef  = useRef(false);
   const lastTapRef    = useRef<{ time: number; x: number } | null>(null);
   const reconnectRef  = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const refreshInFlightRef = useRef(false);
   const reconnectCountRef = useRef(0);
   const stallTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const [activeStreamUrl, setActiveStreamUrl] = useState(streamUrl);
+  const [activeClearKeys, setActiveClearKeys] = useState<Record<string, string>>(clearKeys);
+  const [activeFormat, setActiveFormat] = useState<string | undefined>(format);
+  const [activeCookie, setActiveCookie] = useState<string | undefined>(sessionCookie);
+  const [activeTimingMeta, setActiveTimingMeta] = useState<LiveStreamTimingMeta | undefined>(timingMeta);
+
+  const activeStreamRef = useRef({
+    url: unwrapProxyUrl(streamUrl),
+    loadedPrefix: getLiveTokenPrefix(streamUrl),
+    activePrefix: getLiveTokenPrefix(streamUrl),
+    sessionCookie,
+  });
+
+  useEffect(() => {
+    const raw = unwrapProxyUrl(streamUrl);
+    const prefix = getLiveTokenPrefix(raw);
+    setActiveStreamUrl(streamUrl);
+    setActiveClearKeys(clearKeys);
+    setActiveFormat(format);
+    setActiveCookie(sessionCookie);
+    setActiveTimingMeta(timingMeta);
+    activeStreamRef.current = {
+      url: raw,
+      loadedPrefix: prefix,
+      activePrefix: prefix,
+      sessionCookie,
+    };
+  }, [streamUrl, clearKeys, format, sessionCookie, timingMeta]);
 
   const [status, setStatus]           = useState<Status>("idle");
   const [statusMsg, setStatusMsg]     = useState("Initializing…");
@@ -189,12 +334,74 @@ export function LivePlayer({
   }, []);
 
   /* ── Detect HLS vs DASH ─────────────────────────────────────────────── */
-  const isHls = /\.m3u8/i.test(streamUrl) || streamUrl.includes("m3u8") || streamUrl.includes("/recorded-stream/");
-  const isDash = /\.mpd/i.test(streamUrl) || streamUrl.includes("mpd");
+  const decodedStreamUrl = unwrapProxyUrl(activeStreamUrl).toLowerCase();
+  const normFormat = (activeFormat || "").toLowerCase();
+  const isDash = normFormat === "dash" || /\.mpd(\?|$)/i.test(decodedStreamUrl) || decodedStreamUrl.includes(".mpd");
+  const isHls = !isDash && (normFormat === "hls" || /\.m3u8(\?|$)/i.test(decodedStreamUrl) || decodedStreamUrl.includes("m3u8") || decodedStreamUrl.includes("/recorded-stream/"));
+
+  /* ── Proactive token refresh for expiring live streams ──────────────── */
+  const refreshLiveToken = useCallback(
+    async (forceReloadOnIncompatible = false): Promise<boolean> => {
+      if (!onRefreshStream || refreshInFlightRef.current) return false;
+      refreshInFlightRef.current = true;
+      try {
+        const next = await onRefreshStream(true);
+        if (!next?.streamUrl) return false;
+        const nextRaw = unwrapProxyUrl(next.streamUrl);
+        const nextPrefix = getLiveTokenPrefix(nextRaw);
+        const prevPrefix = activeStreamRef.current.activePrefix;
+        const compatible =
+          prevPrefix === nextPrefix ||
+          (prevPrefix.includes("/api/ls/") && nextPrefix.includes("/api/ls/")) ||
+          (prevPrefix.includes("/recorded-stream/") && nextPrefix.includes("/recorded-stream/"));
+
+        activeStreamRef.current = {
+          url: nextRaw,
+          loadedPrefix: activeStreamRef.current.loadedPrefix || nextPrefix,
+          activePrefix: nextPrefix,
+          sessionCookie: next.sessionCookie ?? activeStreamRef.current.sessionCookie,
+        };
+        setActiveCookie(next.sessionCookie ?? activeCookie);
+        setActiveTimingMeta(next.timingMeta);
+        if (next.clearKeys && Object.keys(next.clearKeys).length > 0) {
+          setActiveClearKeys(next.clearKeys);
+        }
+        if (next.format) {
+          setActiveFormat(next.format);
+        }
+
+        if (!compatible && forceReloadOnIncompatible) {
+          activeStreamRef.current.loadedPrefix = nextPrefix;
+          setActiveStreamUrl(next.streamUrl);
+          setAttempt((a) => a + 1);
+        }
+        return true;
+      } catch {
+        return false;
+      } finally {
+        refreshInFlightRef.current = false;
+      }
+    },
+    [onRefreshStream, activeCookie],
+  );
+
+  useEffect(() => {
+    if (status !== "ready" || !onRefreshStream) return;
+    const delayMs = computeLiveRefreshDelayMs(activeStreamRef.current.url, activeTimingMeta);
+    if (!delayMs) return;
+    if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+    refreshTimerRef.current = setTimeout(async () => {
+      await refreshLiveToken(false);
+    }, delayMs);
+    return () => {
+      if (refreshTimerRef.current) clearTimeout(refreshTimerRef.current);
+    };
+  }, [status, activeTimingMeta, onRefreshStream, refreshLiveToken]);
 
   /* ── Core setup ──────────────────────────────────────────────────────── */
   useEffect(() => {
-    if (!streamUrl) return;
+    const rawTarget = unwrapProxyUrl(activeStreamUrl);
+    if (!rawTarget) return;
     let cancelled = false;
 
     async function setup() {
@@ -221,64 +428,66 @@ export function LivePlayer({
         hlsRef.current = null;
       }
 
+      const initialCookie = activeStreamRef.current.sessionCookie ?? activeCookie;
+      const initialPrefix = getLiveTokenPrefix(rawTarget);
+      activeStreamRef.current.loadedPrefix = initialPrefix;
+      activeStreamRef.current.activePrefix = initialPrefix;
+      activeStreamRef.current.url = rawTarget;
+
       try {
         /* ── HLS path ── */
         if (isHls) {
-          // Only use native HLS on Safari/iOS — Chrome now reports canPlayType
-          // truthy for HLS but its native engine fetches variant playlists
-          // without query params (CloudFront signature), causing 403s.
-          // HLS.js is always preferred when supported.
           const isSafariNative =
-            !!(video as any).webkitEnterFullscreen &&              // iOS Safari
-            !/Chrome|CriOS|android/i.test(navigator.userAgent);   // not Chrome/Android
-          const hlsJsSupported = (await import("hls.js")).default?.isSupported?.() ?? false;
+            !!(video as any).webkitEnterFullscreen &&
+            !/Chrome|CriOS|android/i.test(navigator.userAgent);
+          const HlsModule = await import("hls.js");
+          const Hls = (HlsModule as any).default ?? HlsModule;
+          const hlsJsSupported = Hls?.isSupported?.() ?? false;
+
+          await refreshVideoProxyUrl();
+          if (cancelled) return;
 
           if (isSafariNative && !hlsJsSupported) {
-            video.src = streamUrl;
+            video.src = proxyLiveUrl(rawTarget, initialCookie);
             video.play().catch(() => {});
             if (!cancelled) setStatus("ready");
             return;
           }
 
-          // hls.js for Chrome/Firefox
           setStatusMsg("Loading HLS engine…");
-          const HlsModule = await import("hls.js");
-          const Hls = (HlsModule as any).default ?? HlsModule;
-          if (!Hls.isSupported()) throw new Error("HLS is not supported in this browser");
-          if (cancelled) return;
+          if (!hlsJsSupported) throw new Error("HLS is not supported in this browser");
 
-          // ── Signature re-attachment ────────────────────────────────────
-          // HLS.js resolves variant playlists / segments relative to the master
-          // manifest URL and strips query params (CloudFront signature) → 403.
-          // We extract the signature from the original streamUrl and re-attach
-          // it to every request. Keep HLS.js's own loader underneath this
-          // wrapper: it has a separate AbortController and retry state for
-          // every playlist/segment request.
           let sigParams = "";
-          let sigHost   = "";
+          let sigHost = "";
           try {
-            const u = new URL(streamUrl);
-            sigHost   = u.hostname;
-            sigParams = u.search.startsWith("?") ? u.search.slice(1) : u.search;
+            const u = new URL(rawTarget);
+            if (u.hostname.includes("cloudfront.net")) {
+              sigHost = u.hostname;
+              sigParams = u.search.startsWith("?") ? u.search.slice(1) : u.search;
+            }
           } catch {}
 
           function addSig(url: string): string {
             if (!sigParams || !sigHost) return url;
             if (!url.includes(sigHost)) return url;
-            // Avoid duplicate signature params
-            if (url.includes("Signature=") || url.includes("signature=") || (sigParams.startsWith("q=") && url.includes("q="))) return url;
+            if (url.includes("Signature=") || url.includes("signature=") || url.includes("Policy=")) return url;
             return url.includes("?") ? `${url}&${sigParams}` : `${url}?${sigParams}`;
           }
 
           const BaseLoader = Hls.DefaultConfig.loader;
           class SignedLoader extends BaseLoader {
             load(context: any, config: any, callbacks: any) {
-              context.url = proxyLiveUrl(addSig(context.url ?? ""));
+              const live = activeStreamRef.current;
+              let target = unwrapProxyUrl(context.url ?? "");
+              if (live.loadedPrefix && live.activePrefix && live.loadedPrefix !== live.activePrefix) {
+                target = rewriteLiveTokenPrefix(target, live.loadedPrefix, live.activePrefix);
+              }
+              target = addSig(target);
+              context.url = proxyLiveUrl(target, live.sessionCookie);
               return super.load(context, config, callbacks);
             }
           }
 
-          await refreshVideoProxyUrl();
           const hls = new Hls({
             liveSyncDurationCount: 4,
             liveMaxLatencyDurationCount: 12,
@@ -291,6 +500,9 @@ export function LivePlayer({
             capLevelToPlayerSize: true,
             enableWorker: true,
             lowLatencyMode: false,
+            manifestLoadingTimeOut: 25_000,
+            levelLoadingTimeOut: 25_000,
+            fragLoadingTimeOut: 25_000,
             manifestLoadingMaxRetry: 6,
             levelLoadingMaxRetry: 6,
             fragLoadingMaxRetry: 8,
@@ -301,26 +513,35 @@ export function LivePlayer({
           });
           hlsRef.current = hls;
 
-          hls.loadSource(proxyLiveUrl(streamUrl));
+          hls.loadSource(proxyLiveUrl(rawTarget, initialCookie));
           hls.attachMedia(video);
 
+          let manifestParsed = false;
           await new Promise<void>((resolve, reject) => {
-            hls.on(Hls.Events.MANIFEST_PARSED, (_: any, data: any) => {
+            const onParsed = (_: any, data: any) => {
+              manifestParsed = true;
+              hls.off(Hls.Events.ERROR, onInitError);
               if (cancelled) return;
-              // Build quality list
               const levels: QualityTrack[] = (data.levels ?? [])
                 .map((l: any, i: number) => ({ height: l.height || 0, bandwidth: l.bitrate || 0, raw: i }))
                 .filter((l: QualityTrack) => l.height > 0)
                 .sort((a: QualityTrack, b: QualityTrack) => b.height - a.height);
               setQualities(levels);
               resolve();
-            });
-            hls.on(Hls.Events.ERROR, (_: any, data: any) => {
-              if (data.fatal) reject(new Error(data.details || "HLS error"));
-            });
+            };
+            const onInitError = (_: any, data: any) => {
+              if (!manifestParsed && data.fatal) {
+                hls.off(Hls.Events.MANIFEST_PARSED, onParsed);
+                hls.off(Hls.Events.ERROR, onInitError);
+                reject(new Error(data.details || "HLS error"));
+              }
+            };
+            hls.on(Hls.Events.MANIFEST_PARSED, onParsed);
+            hls.on(Hls.Events.ERROR, onInitError);
           });
 
           if (cancelled) return;
+          reconnectCountRef.current = 0;
           video.play().catch(() => {});
           setStatus("ready");
 
@@ -328,8 +549,13 @@ export function LivePlayer({
             if (cancelled) return;
             if (data.fatal) {
               if (data.type === "networkError") {
-                // Auto-reconnect
                 scheduleReconnect();
+              } else if (data.type === "mediaError") {
+                try {
+                  hls.recoverMediaError();
+                } catch {
+                  scheduleReconnect();
+                }
               } else {
                 setStatus("error");
                 setError(data.details || "Fatal stream error");
@@ -352,9 +578,8 @@ export function LivePlayer({
         await player.attach(video);
         playerRef.current = player;
 
-        // ClearKey DRM
         const shakaKeys: Record<string, string> = {};
-        for (const [kid, key] of Object.entries(clearKeys)) {
+        for (const [kid, key] of Object.entries(activeClearKeys)) {
           if (isHex32(kid) && isHex32(key)) {
             shakaKeys[hexToBase64url(kid)] = hexToBase64url(key);
           }
@@ -374,7 +599,7 @@ export function LivePlayer({
               baseDelay: 500,
               backoffFactor: 1.5,
               fuzzFactor: 0.4,
-              timeout: 12000,
+              timeout: 15000,
             },
           },
           ...(Object.keys(shakaKeys).length > 0 ? { drm: { clearKeys: shakaKeys } } : {}),
@@ -384,7 +609,14 @@ export function LivePlayer({
         if (netEngine) {
           netEngine.registerRequestFilter((_type: number, request: any) => {
             if (!request.uris || request.uris.length === 0) return;
-            request.uris = request.uris.map((u: string) => proxyLiveUrl(u));
+            const live = activeStreamRef.current;
+            request.uris = request.uris.map((u: string) => {
+              let target = unwrapProxyUrl(u);
+              if (live.loadedPrefix && live.activePrefix && live.loadedPrefix !== live.activePrefix) {
+                target = rewriteLiveTokenPrefix(target, live.loadedPrefix, live.activePrefix);
+              }
+              return proxyLiveUrl(target, live.sessionCookie);
+            });
           });
         }
 
@@ -392,8 +624,9 @@ export function LivePlayer({
           if (cancelled) return;
           const detail = (event as any).detail ?? event;
           const code: number = detail?.code ?? 0;
-          // Code 7000-7999 = network errors → reconnect
-          if (code >= 7000 && code < 8000) {
+          if (code >= 1000 && code < 2000) {
+            scheduleReconnect();
+          } else if (code >= 7000 && code < 8000) {
             scheduleReconnect();
           } else {
             setStatus("error");
@@ -417,14 +650,19 @@ export function LivePlayer({
           setQualities(tracks);
         });
 
-        await player.load(proxyLiveUrl(streamUrl));
+        await player.load(proxyLiveUrl(rawTarget, initialCookie));
         if (cancelled) return;
 
+        reconnectCountRef.current = 0;
         setStatus("ready");
         video.play().catch(() => {});
       } catch (err: unknown) {
         if (!cancelled) {
           const e = err as any;
+          if (onRefreshStream && reconnectCountRef.current < 2) {
+            scheduleReconnect();
+            return;
+          }
           setStatus("error");
           setError(e instanceof Error ? e.message : e?.message ? String(e.message) : "Unknown error");
         }
@@ -446,19 +684,31 @@ export function LivePlayer({
       }
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [streamUrl, attempt]);
+  }, [activeStreamUrl, attempt]);
 
-  /* ── Auto-reconnect ──────────────────────────────────────────────────── */
+  /* ── Auto-reconnect (refreshes token instead of reloading page) ─────── */
   function scheduleReconnect() {
+    if (reconnectRef.current) return;
     reconnectCountRef.current += 1;
-    if (reconnectCountRef.current > 2) {
-      window.location.reload();
+    if (reconnectCountRef.current > 4) {
+      setStatus("error");
+      setError("Live stream connection lost. Tap Reconnect to try again.");
       return;
     }
-    const delay = Math.min(2000 * reconnectCountRef.current, 16000);
-    setStatusMsg(`Stream interrupted — reconnecting in ${delay / 1000}s…`);
+    const delay = Math.min(1500 * reconnectCountRef.current, 8000);
+    setStatusMsg(`Refreshing live stream (${reconnectCountRef.current}/4)…`);
     setStatus("loading");
-    reconnectRef.current = setTimeout(() => {
+    reconnectRef.current = setTimeout(async () => {
+      reconnectRef.current = null;
+      if (onRefreshStream) {
+        const refreshed = await refreshLiveToken(true);
+        if (refreshed) {
+          setActiveStreamUrl((prev) => {
+            const nextRaw = activeStreamRef.current.url;
+            return unwrapProxyUrl(prev) === nextRaw ? prev : nextRaw;
+          });
+        }
+      }
       setAttempt((a) => a + 1);
     }, delay);
   }
@@ -477,10 +727,10 @@ export function LivePlayer({
       const wasPlaying = !video.paused;
       stallTimerRef.current = setTimeout(() => {
         stallTimerRef.current = null;
-        if (wasPlaying && !video.paused && video.readyState < 3) {
+        if (wasPlaying && !video.paused && !document.hidden && video.readyState < 3) {
           scheduleReconnect();
         }
-      }, 20000); // Increased from 8s to 20s
+      }, 20000);
     };
     const onCanPlay = () => {
       setBuffering(false);
@@ -629,8 +879,8 @@ export function LivePlayer({
       if (height === "auto") {
         hlsRef.current.currentLevel = -1;
       } else {
-        const idx = qualities.findIndex((q) => q.height === height);
-        if (idx !== -1) hlsRef.current.currentLevel = idx;
+        const track = qualities.find((q) => q.height === height);
+        if (track && typeof track.raw === "number") hlsRef.current.currentLevel = track.raw;
       }
     } else if (playerRef.current) {
       if (height === "auto") {
@@ -844,8 +1094,23 @@ export function LivePlayer({
           <span className="text-4xl">📡</span>
           <p className="text-sm text-[#ff6584] max-w-xs leading-relaxed">{error}</p>
           <button
-            onClick={(e) => { e.stopPropagation(); reconnectCountRef.current = 0; setAttempt((a) => a + 1); }}
-            className="flex items-center gap-2 px-5 py-2 rounded-lg text-white text-sm font-medium"
+            onClick={async (e) => {
+              e.stopPropagation();
+              reconnectCountRef.current = 0;
+              if (onRefreshStream) {
+                setStatus("loading");
+                setStatusMsg("Refreshing live stream…");
+                const ok = await refreshLiveToken(true);
+                if (ok) {
+                  setActiveStreamUrl((prev) => {
+                    const nextRaw = activeStreamRef.current.url;
+                    return unwrapProxyUrl(prev) === nextRaw ? prev : nextRaw;
+                  });
+                }
+              }
+              setAttempt((a) => a + 1);
+            }}
+            className="flex items-center gap-2 px-5 py-2 rounded-lg text-white text-sm font-medium cursor-pointer"
             style={{ background: ACCENT }}
           >
             <RefreshCw className="w-4 h-4" /> Reconnect

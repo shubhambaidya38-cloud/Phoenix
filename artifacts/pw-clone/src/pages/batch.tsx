@@ -25,10 +25,14 @@ import { useToast } from "@/hooks/use-toast";
 function getLectureStatus(item: ScheduleItem): "live" | "upcoming" | "completed" {
   if (!item?.data) return "upcoming";
   const now = Date.now();
+  const tag = String((item.data as any).tag || "").trim().toLowerCase();
+  const statusStr = String(item.data.status || "").trim().toUpperCase();
   const start = item.data.startTime ? new Date(item.data.startTime).getTime() : NaN;
-  const end   = item.data.endTime ? new Date(item.data.endTime).getTime() : NaN;
-  if (item.data.status === "LIVE" || (!isNaN(start) && !isNaN(end) && now >= start && now <= end)) return "live";
-  if ((!isNaN(end) && now > end) || item.data.status === "COMPLETED") return "completed";
+  const end = item.data.endTime ? new Date(item.data.endTime).getTime() : NaN;
+  if (statusStr === "LIVE" || tag === "live") return "live";
+  if (statusStr === "COMPLETED" || tag === "ended") return "completed";
+  if (!isNaN(start) && !isNaN(end) && end > start && now >= start && now <= end) return "live";
+  if (!isNaN(end) && now > end) return "completed";
   return "upcoming";
 }
 
@@ -115,9 +119,12 @@ function LiveScheduleCard({ item }: { item: ScheduleItem }) {
   const handleClick = () => {
     if (!isVideo || status === "upcoming") return;
     if (status === "live") {
-      // Open the dedicated live player
+      // Open the dedicated live player with subjectId so stream resolution succeeds reliably
       const params = new URLSearchParams({
-        batchId, videoId: scheduleId,
+        batchId,
+        subjectId: subjectId || item.data.batchSubjectId || "",
+        videoId: scheduleId,
+        topicId: topicId || scheduleId,
         title: topic,
         backUrl: `/batch/${batchId}`,
       });

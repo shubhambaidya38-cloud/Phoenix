@@ -1,6 +1,10 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useLocation } from "wouter";
-import { LivePlayer } from "@/components/LivePlayer";
+import {
+  LivePlayer,
+  type LiveStreamRefreshResult,
+  type LiveStreamTimingMeta,
+} from "@/components/LivePlayer";
 import { apiUrl } from "@/lib/apiUrl";
 import { decodePwMarco, decryptPwMarcoV2 } from "@/lib/pwmarco";
 
@@ -9,6 +13,9 @@ const PROXY_BASE = apiUrl("/api");
 interface ResolvedStream {
   streamUrl: string;
   clearKeys: Record<string, string>;
+  format?: string;
+  sessionCookie?: string;
+  timingMeta?: LiveStreamTimingMeta;
   title: string;
   backUrl: string;
 }
@@ -19,26 +26,134 @@ type PageState =
   | { kind: "error"; message: string; backUrl: string }
   | { kind: "no-url"; backUrl: string };
 
+async function fetchLiveStreamFromApi(params: {
+  batchId: string;
+  subjectId: string;
+  videoId: string;
+  topicId: string;
+  title: string;
+  forceRefresh?: boolean;
+  signal?: AbortSignal;
+}): Promise<LiveStreamRefreshResult & { title?: string }> {
+  const { batchId, subjectId, videoId, topicId, title, forceRefresh, signal } = params;
+  const refreshQs = forceRefresh ? "&refresh=1" : "";
+  const titleQs = title ? `&title=${encodeURIComponent(title)}` : "";
+
+  const normalizeUrl = (u: string, origin: string) => {
+    if (!u) return "";
+    if (/^https?:\/\//i.test(u)) return u;
+    if (u.startsWith("/api/")) return u;
+    return u.startsWith("/") ? `${origin}${u}` : `${origin}/${u}`;
+  };
+
+  const parsePayload = async (json: any): Promise<(LiveStreamRefreshResult & { title?: string }) | null> => {
+    if (!json || typeof json !== "object") return null;
+    const pwMarcoOrigin = (typeof json?.baseUrl === "string" && json.baseUrl) || "https://web.pwmarco.xyz";
+    const sessionCookie = typeof json?.sessionCookie === "string" ? json.sessionCookie : undefined;
+    let d = (json.data ?? json) as any;
+    let streamUrl = "";
+    let clearKeys: Record<string, string> = d?.clearKeys && typeof d.clearKeys === "object" ? d.clearKeys : {};
+
+    if (json?.v === "1" && json?.d) {
+      const decoded = decodePwMarco(json.d);
+      if (decoded?.success && decoded?.data?.url) {
+        d = decoded.data;
+        streamUrl = normalizeUrl(d.url, pwMarcoOrigin);
+        clearKeys = d.clearKeys && typeof d.clearKeys === "object" ? d.clearKeys : clearKeys;
+      }
+    } else if (json?.n && json?.i && json?.d) {
+      const decrypted = await decryptPwMarcoV2(json);
+      if (decrypted?.src) {
+        streamUrl = normalizeUrl(decrypted.src, pwMarcoOrigin);
+        clearKeys = decrypted.clearKeys && typeof decrypted.clearKeys === "object" ? decrypted.clearKeys : clearKeys;
+      }
+    }
+
+    if (!streamUrl) {
+      const rawUrl = d?.streamUrl ?? d?.url ?? d?.directUrl ?? "";
+      if (!rawUrl || typeof rawUrl !== "string") return null;
+      const signedQs = typeof d?.signedUrl === "string" ? d.signedUrl : "";
+      const withQs = signedQs && !rawUrl.includes("?") ? `${rawUrl}${signedQs}` : rawUrl;
+      streamUrl = normalizeUrl(withQs, pwMarcoOrigin);
+    }
+
+    const format =
+      typeof d?.format === "string"
+        ? d.format
+        : typeof d?.video_container === "string"
+          ? d.video_container
+          : undefined;
+
+    return {
+      streamUrl,
+      clearKeys,
+      format,
+      sessionCookie,
+      title: typeof d?.topic === "string" && d.topic ? d.topic : undefined,
+      timingMeta: {
+        expiresAt: typeof d?.expiresAt === "number" ? d.expiresAt : null,
+        expiresInMs: typeof d?.expiresInMs === "number" ? d.expiresInMs : null,
+        refreshInMs: typeof d?.refreshInMs === "number" ? d.refreshInMs : null,
+        signatureExpireAt: typeof d?.signatureExpireAt === "number" ? d.signatureExpireAt : null,
+        signatureRefreshAt: typeof d?.signatureRefreshAt === "number" ? d.signatureRefreshAt : null,
+        serverNow: typeof d?.serverNow === "number" ? d.serverNow : null,
+      },
+    };
+  };
+
+  const fetchEndpoint = async (url: string, timeoutMs: number) => {
+    const controller = new AbortController();
+    const onParentAbort = () => controller.abort();
+    if (signal) {
+      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+      signal.addEventListener("abort", onParentAbort, { once: true });
+    }
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(url, { signal: controller.signal, cache: "no-store" });
+      if (!res.ok) throw new Error(`API error ${res.status}`);
+      const json = await res.json();
+      const parsed = await parsePayload(json);
+      if (!parsed?.streamUrl) throw new Error("No stream URL returned by API");
+      return parsed;
+    } finally {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", onParentAbort);
+    }
+  };
+
+  const streamQs = `?parentId=${encodeURIComponent(batchId)}&batchId=${encodeURIComponent(batchId)}&subjectId=${encodeURIComponent(subjectId)}&childId=${encodeURIComponent(videoId)}&urlType=penpencilvdo&videoId=${encodeURIComponent(videoId)}&topicId=${encodeURIComponent(topicId)}${titleQs}${refreshQs}`;
+  const primaryQs = `?batchId=${encodeURIComponent(batchId)}&subjectId=${encodeURIComponent(subjectId)}&childId=${encodeURIComponent(videoId)}&lectureId=${encodeURIComponent(videoId)}&scheduleId=${encodeURIComponent(videoId)}${titleQs}${refreshQs}`;
+
+  try {
+    return await fetchEndpoint(`${PROXY_BASE}/pwmarco-stream-url${streamQs}`, 14_000);
+  } catch (err: any) {
+    if (signal?.aborted) throw err;
+    return await fetchEndpoint(`${PROXY_BASE}/pwmarco-primary-stream${primaryQs}`, 14_000);
+  }
+}
+
 export default function LiveWatch() {
   const [, navigate] = useLocation();
   const [state, setState] = useState<PageState | null>(null);
+  const [loadNonce, setLoadNonce] = useState(0);
+
+  const sp = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
+  const batchId = sp?.get("batchId") || sp?.get("parentId") || "";
+  const rawSubj = sp?.get("subjectId") || sp?.get("subject_id") || "";
+  const subjectId = rawSubj.includes("[object") || rawSubj.includes("%5Bobject") ? "" : rawSubj;
+  const videoId = sp?.get("videoId") || sp?.get("childId") || "";
+  const topicId = sp?.get("topicId") || videoId;
+  const title = sp?.get("title") || "Live Class";
+  const backUrl = sp?.get("backUrl") || "/pw";
 
   useEffect(() => {
-    const sp = new URLSearchParams(window.location.search);
+    const params = new URLSearchParams(window.location.search);
+    const directStreamUrl = params.get("streamUrl") || params.get("url") || "";
 
-    // Params
-    const directStreamUrl = sp.get("streamUrl") || sp.get("url") || "";
-    const batchId  = sp.get("batchId")  || "";
-    const subjectId = sp.get("subjectId") || "";
-    const videoId  = sp.get("videoId")  || sp.get("childId") || "";
-    const topicId  = sp.get("topicId") || videoId;
-    const title    = sp.get("title")    || "Live Class";
-    const backUrl  = sp.get("backUrl")  || "/pw";
-
-    // Optional inline clearKeys (JSON) — only used with directStreamUrl
     let inlineClearKeys: Record<string, string> = {};
     try {
-      const raw = sp.get("clearKeys");
+      const raw = params.get("clearKeys");
       if (raw) inlineClearKeys = JSON.parse(raw);
     } catch {}
 
@@ -57,63 +172,39 @@ export default function LiveWatch() {
 
       let cancelled = false;
       const controller = new AbortController();
-      const timeoutId = setTimeout(() => controller.abort(), 11_000);
 
       (async () => {
         try {
-          const qs = `?parentId=${encodeURIComponent(batchId)}&subjectId=${encodeURIComponent(subjectId)}&childId=${encodeURIComponent(videoId)}&urlType=penpencilvdo&videoId=${encodeURIComponent(videoId)}&topicId=${encodeURIComponent(topicId)}${title ? `&title=${encodeURIComponent(title)}` : ""}`;
-          const res = await fetch(`${PROXY_BASE}/pwmarco-stream-url${qs}`, {
+          const result = await fetchLiveStreamFromApi({
+            batchId,
+            subjectId,
+            videoId,
+            topicId,
+            title,
+            forceRefresh: loadNonce > 0,
             signal: controller.signal,
-            cache: "no-store",
           });
-          clearTimeout(timeoutId);
-          if (!res.ok) throw new Error(`API error ${res.status}`);
-          const json = await res.json();
-
           if (cancelled) return;
-
-          const pwMarcoOrigin = (typeof json?.baseUrl === "string" && json.baseUrl) || "https://web.pwmarco.xyz";
-          const normalizeUrl = (u: string) => (u.startsWith("/") ? `${pwMarcoOrigin}${u}` : u);
-          let d = (json.data ?? json) as any;
-          let streamUrl = "";
-          let clearKeys: Record<string, string> = d?.clearKeys ?? {};
-
-          if (json?.v === "1" && json?.d) {
-            const decoded = decodePwMarco(json.d);
-            if (decoded?.success && decoded?.data?.url) {
-              d = decoded.data;
-              streamUrl = normalizeUrl(d.url);
-              clearKeys = d.clearKeys ?? clearKeys;
-            }
-          } else if (json?.n && json?.i && json?.d) {
-            const decrypted = await decryptPwMarcoV2(json);
-            if (decrypted?.src) {
-              streamUrl = normalizeUrl(decrypted.src);
-              clearKeys = decrypted.clearKeys ?? clearKeys;
-            }
-          }
-
-          if (!streamUrl) {
-            const rawUrl = d?.streamUrl ?? d?.url ?? d?.directUrl ?? "";
-            if (!rawUrl) throw new Error("No stream URL returned by API");
-            const signedQs = typeof d?.signedUrl === "string" ? d.signedUrl : "";
-            streamUrl = signedQs && !rawUrl.includes("?")
-              ? `${rawUrl}${signedQs}`
-              : normalizeUrl(rawUrl);
-          }
-
-          const resolvedTitle = d?.topic || title;
-
           setState({
             kind: "ready",
-            stream: { streamUrl, clearKeys, title: resolvedTitle, backUrl },
+            stream: {
+              streamUrl: result.streamUrl,
+              clearKeys: result.clearKeys ?? {},
+              format: result.format,
+              sessionCookie: result.sessionCookie,
+              timingMeta: result.timingMeta,
+              title: result.title || title,
+              backUrl,
+            },
           });
         } catch (err: any) {
-          clearTimeout(timeoutId);
           if (!cancelled) {
             setState({
               kind: "error",
-              message: err?.name === "AbortError" ? "Live stream timed out. Please retry." : (err?.message || "Failed to load live stream"),
+              message:
+                err?.name === "AbortError"
+                  ? "Live stream timed out. Please retry."
+                  : err?.message || "Failed to load live stream",
               backUrl,
             });
           }
@@ -122,7 +213,6 @@ export default function LiveWatch() {
 
       return () => {
         cancelled = true;
-        clearTimeout(timeoutId);
         controller.abort();
       };
     }
@@ -130,12 +220,38 @@ export default function LiveWatch() {
     /* ── Case 3: nothing useful provided ─────────────────────────────── */
     setState({ kind: "no-url", backUrl });
     return undefined;
-  }, []);
+  }, [batchId, subjectId, videoId, topicId, title, backUrl, loadNonce]);
+
+  const handleRefreshStream = useCallback(
+    async (forceRefresh = true): Promise<LiveStreamRefreshResult | null> => {
+      if (!batchId || !videoId) return null;
+      try {
+        const result = await fetchLiveStreamFromApi({
+          batchId,
+          subjectId,
+          videoId,
+          topicId,
+          title,
+          forceRefresh,
+        });
+        return {
+          streamUrl: result.streamUrl,
+          clearKeys: result.clearKeys,
+          format: result.format,
+          sessionCookie: result.sessionCookie,
+          timingMeta: result.timingMeta,
+        };
+      } catch {
+        return null;
+      }
+    },
+    [batchId, subjectId, videoId, topicId, title],
+  );
 
   /* ── Back handler ────────────────────────────────────────────────── */
-  function goBack(backUrl: string) {
-    if (backUrl.startsWith("http")) window.location.href = backUrl;
-    else navigate(backUrl);
+  function goBack(targetBackUrl: string) {
+    if (targetBackUrl.startsWith("http")) window.location.href = targetBackUrl;
+    else navigate(targetBackUrl);
   }
 
   /* ── Loading state (API fetch in progress) ───────────────────────── */
@@ -237,7 +353,7 @@ export default function LiveWatch() {
           {state.message}
         </p>
         <button
-          onClick={() => window.location.reload()}
+          onClick={() => setLoadNonce((n) => n + 1)}
           style={{
             padding: "8px 20px", borderRadius: 8, background: "#e53935",
             color: "#fff", fontSize: 14, fontWeight: 600, border: "none", cursor: "pointer",
@@ -299,6 +415,10 @@ export default function LiveWatch() {
         streamUrl={stream.streamUrl}
         title={stream.title}
         clearKeys={stream.clearKeys}
+        format={stream.format}
+        sessionCookie={stream.sessionCookie}
+        timingMeta={stream.timingMeta}
+        onRefreshStream={handleRefreshStream}
         onBack={() => goBack(stream.backUrl)}
       />
     </div>

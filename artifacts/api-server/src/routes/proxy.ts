@@ -926,28 +926,58 @@ async function resolveFastStreamCandidates(params: {
 
   let effectiveSubjectId = subjectId;
   if (!effectiveSubjectId && batchId) {
-    const cached = BATCH_SUBJECT_CACHE.get(batchId);
-    if (cached && cached.expiresAt > Date.now() && cached.subjectIds.length > 0) {
-      effectiveSubjectId = cached.subjectIds[0];
-    } else {
+    // 1. Try exact match from today's schedule first (critical for live classes)
+    if (lectureId) {
       try {
-        const pwApi = await getPwApiUrl();
-        const bRes = await fetch(`${pwApi}/v3/batches/${encodeURIComponent(batchId)}/details`, {
-          headers: { Origin: "https://pwx.pages.dev", Referer: "https://pwx.pages.dev/" },
-          signal: AbortSignal.timeout(2500),
-        });
-        if (bRes.ok) {
-          const bJson: any = await bRes.json();
-          const ids = (Array.isArray(bJson?.data?.subjects) ? bJson.data.subjects : [])
-            .filter((s: any) => s?._id && !String(s?.slug || "").includes("notices"))
-            .map((s: any) => String(s._id));
-          if (ids.length > 0) {
-            BATCH_SUBJECT_CACHE.set(batchId, { subjectIds: ids, expiresAt: Date.now() + 5 * 60_000 });
-            effectiveSubjectId = ids[0];
-          }
+        const sched = await fetchPwMarcoProxyFallback(
+          `v2/batches/${encodeURIComponent(batchId)}/todays-schedule`,
+          `?batchId=${encodeURIComponent(batchId)}`,
+        );
+        const list = Array.isArray(sched?.body?.data) ? sched!.body.data : [];
+        const match = list.find(
+          (item: any) =>
+            String(item?._id || "") === lectureId ||
+            String(item?.data?._id || "") === lectureId,
+        );
+        const rawSubj = match?.data?.subjectId;
+        const matchedSubjId =
+          (rawSubj && typeof rawSubj === "object" ? rawSubj._id : rawSubj) ||
+          match?.data?.subject_id ||
+          match?.data?.subject?._id ||
+          "";
+        if (matchedSubjId) {
+          effectiveSubjectId = String(matchedSubjId);
         }
       } catch {
-        // continue with empty subjectId
+        // fall through to batch details lookup
+      }
+    }
+
+    // 2. Fallback to batch details subjects list
+    if (!effectiveSubjectId) {
+      const cached = BATCH_SUBJECT_CACHE.get(batchId);
+      if (cached && cached.expiresAt > Date.now() && cached.subjectIds.length > 0) {
+        effectiveSubjectId = cached.subjectIds[0];
+      } else {
+        try {
+          const pwApi = await getPwApiUrl();
+          const bRes = await fetch(`${pwApi}/v3/batches/${encodeURIComponent(batchId)}/details`, {
+            headers: { Origin: "https://pwx.pages.dev", Referer: "https://pwx.pages.dev/" },
+            signal: AbortSignal.timeout(2500),
+          });
+          if (bRes.ok) {
+            const bJson: any = await bRes.json();
+            const ids = (Array.isArray(bJson?.data?.subjects) ? bJson.data.subjects : [])
+              .filter((s: any) => s?._id && !String(s?.slug || "").includes("notices"))
+              .map((s: any) => String(s._id));
+            if (ids.length > 0) {
+              BATCH_SUBJECT_CACHE.set(batchId, { subjectIds: ids, expiresAt: Date.now() + 5 * 60_000 });
+              effectiveSubjectId = ids[0];
+            }
+          }
+        } catch {
+          // continue with empty subjectId
+        }
       }
     }
   }
@@ -1262,7 +1292,7 @@ async function resolveFastStreamCandidates(params: {
   const winner = await Promise.race([
     raceWinnerPromise,
     new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error("Fast stream race timeout")), 8_500),
+      setTimeout(() => reject(new Error("Fast stream race timeout")), 12_000),
     ),
   ]);
   const nowDone = Date.now();
@@ -1500,9 +1530,14 @@ proxyRouter.get("/pwmarco-video-url", async (req, res) => {
 
 // ── pwmarco stream URL proxy (live classes — fast parallel race with guest cookie) ──
 proxyRouter.get("/pwmarco-stream-url", async (req, res) => {
-  const { batchId, parentId, subjectId, childId, videoId, refresh } = req.query as Record<string, string>;
+  const { batchId, parentId, subjectId, childId, videoId, title, refresh } = req.query as Record<string, string>;
   const targetBatch = batchId || parentId || "";
+  let effectiveSubjectId = subjectId || "";
+  if (effectiveSubjectId.includes("[object") || effectiveSubjectId.includes("%5Bobject")) {
+    effectiveSubjectId = "";
+  }
   const targetChild = childId || videoId || "";
+  const forceRefresh = refresh === "1" || refresh === "true";
   const base = await getPwMarcoUrl();
 
   if (!targetChild) {
@@ -1510,28 +1545,42 @@ proxyRouter.get("/pwmarco-stream-url", async (req, res) => {
     return;
   }
 
-  const query = new URLSearchParams(req.query as any).toString();
+  const queryParams = new URLSearchParams(req.query as any);
+  if (targetBatch && !queryParams.get("parentId")) queryParams.set("parentId", targetBatch);
+  if (effectiveSubjectId) queryParams.set("subjectId", effectiveSubjectId);
+  const query = queryParams.toString();
+
   const racers: Promise<any>[] = [
     resolveFastStreamCandidates({
       batchId: targetBatch,
-      subjectId: subjectId || "",
+      subjectId: effectiveSubjectId,
       lectureId: targetChild,
       scheduleId: targetChild,
-      forceRefresh: refresh === "1" || refresh === "true",
+      title: title || undefined,
+      forceRefresh,
     }).then((r) => ({
       success: true,
       data: {
         url: r.url,
         streamUrl: r.url,
         clearKeys: r.clearKeys,
+        format: r.format,
         topic: r.title,
+        source: r.source,
+        sourceId: r.sourceId ?? null,
+        expiresAt: r.expiresAt ?? null,
+        expiresInMs: r.expiresInMs ?? null,
+        refreshInMs: r.refreshInMs ?? null,
+        signatureExpireAt: r.signatureExpireAt ?? null,
+        signatureRefreshAt: r.signatureRefreshAt ?? null,
+        serverNow: r.serverNow ?? null,
       },
       sessionCookie: r.sessionCookie || latestPwMarcoCookie,
     })),
     (async () => {
       const r = await fetchPwMarcoJson(`/api/stream-url?${query}`, {
         referer: `${base}/watch`,
-        timeoutMs: 8500,
+        timeoutMs: 11_500,
       });
       if (r.cookie) latestPwMarcoCookie = r.cookie;
       const inner = r.data?.data ?? r.data;
@@ -1540,14 +1589,39 @@ proxyRouter.get("/pwmarco-stream-url", async (req, res) => {
       const fullSrc = rawSrc.startsWith("http")
         ? rawSrc
         : `${base}${rawSrc.startsWith("/") ? "" : "/"}${rawSrc}`;
+      const isDash =
+        String(inner?.video_container || inner?.videoContainer || inner?.format || "").toLowerCase() === "dash" ||
+        fullSrc.toLowerCase().includes(".mpd");
+      let clearKeys: Record<string, string> | null = inner?.clearKeys || r.data?.clearKeys || null;
+      if (clearKeys && Object.keys(clearKeys).length > 0) {
+        rememberClearKeys(targetChild, clearKeys);
+      } else if (isDash) {
+        const known = getKnownClearKeys(targetChild);
+        if (known) {
+          clearKeys = known;
+        } else {
+          throw new Error("stream-url DASH missing clearKeys");
+        }
+      }
+      const sigExp = normalizeEpochMs(inner?.signatureExpireAt ?? inner?.expiresAt ?? r.data?.expiresAt);
+      const sigRef = normalizeEpochMs(inner?.signatureRefreshAt ?? inner?.refreshAt ?? r.data?.refreshAt);
+      const now = Date.now();
       return {
         success: true,
         data: {
           ...(typeof inner === "object" && inner ? inner : {}),
           url: fullSrc,
           streamUrl: fullSrc,
-          clearKeys: inner?.clearKeys || r.data?.clearKeys || null,
-          topic: inner?.topic || inner?.title || r.data?.title,
+          clearKeys,
+          format: isDash ? "dash" : "hls",
+          topic: inner?.topic || inner?.title || r.data?.title || title,
+          source: "pwmarco-stream-url",
+          expiresAt: sigExp,
+          expiresInMs: sigExp ? Math.max(0, sigExp - now) : null,
+          refreshInMs: sigRef ? Math.max(15_000, sigRef - now) : null,
+          signatureExpireAt: sigExp,
+          signatureRefreshAt: sigRef,
+          serverNow: normalizeEpochMs(inner?.serverNow) ?? null,
         },
         sessionCookie: r.cookie || latestPwMarcoCookie,
       };
@@ -2608,20 +2682,22 @@ proxyRouter.get("/proxy", async (req, res) => {
 
     if (upstream.status < 300 && isHlsManifest) {
       const m3u8Text = await upstream.text();
+      const isLivePlaylist = !m3u8Text.includes("#EXT-X-ENDLIST");
       const segs = extractM3u8Segments(m3u8Text, parsed.href);
       if (segs.length > 0) {
+        const indexedSegs = isLivePlaylist && segs.length > 60 ? segs.slice(-60) : segs;
         MANIFEST_SEGMENTS_INDEX.set(parsed.href, {
-          orderedSegments: segs,
+          orderedSegments: indexedSegs,
           cookie: effectiveCookie,
           expiresAt: Date.now() + 10 * 60_000,
         });
-        for (const s of segs) SEGMENT_TO_MANIFEST.set(s, parsed.href);
-        if (!segs[0].toLowerCase().includes(".m3u8")) {
-          if (!getMediaCache(segs[0]) && !MEDIA_INFLIGHT.has(segs[0])) {
-            void prefetchBinaryAsset(segs[0], effectiveCookie);
-          }
-          if (segs[1] && !getMediaCache(segs[1]) && !MEDIA_INFLIGHT.has(segs[1])) {
-            void prefetchBinaryAsset(segs[1], effectiveCookie);
+        for (const s of indexedSegs) SEGMENT_TO_MANIFEST.set(s, parsed.href);
+        const warmTargets = isLivePlaylist ? segs.slice(-2) : segs.slice(0, 2);
+        for (const target of warmTargets) {
+          if (!target.toLowerCase().includes(".m3u8")) {
+            if (!getMediaCache(target) && !MEDIA_INFLIGHT.has(target)) {
+              void prefetchBinaryAsset(target, effectiveCookie);
+            }
           }
         }
       }
