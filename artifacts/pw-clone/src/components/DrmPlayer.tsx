@@ -775,7 +775,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
     // 1. Primary fast parallel endpoint (backend races own-tokens + lecture-stream + dynamic resolvers)
     try {
       const primQs = `?batchId=${encodeURIComponent(batchId)}&subjectId=${encodeURIComponent(subjectId)}&childId=${encodeURIComponent(childId)}&lectureId=${encodeURIComponent(childId)}&scheduleId=${encodeURIComponent(childId)}${encodedTitle}${refreshQs}${prefQs}`;
-      const primRes = await fetchWithTimeout(`${PROXY_BASE}/pwmarco-primary-stream${primQs}`, 7_500);
+      const primRes = await fetchWithTimeout(`${PROXY_BASE}/pwmarco-primary-stream${primQs}`, 26_000);
       if (primRes.ok) {
         const primData = await primRes.json();
         const sessionCookie = typeof primData?.sessionCookie === "string" ? primData.sessionCookie : undefined;
@@ -1331,6 +1331,7 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
               maxBufferSize: 80 * 1024 * 1024,
               fragLoadingTimeOut: 45_000,
               manifestLoadingTimeOut: 30_000,
+              levelLoadingTimeOut: 30_000,
               fragLoadingMaxRetry: 4,
               fragLoadingRetryDelay: 500,
               xhrSetup: (xhr: XMLHttpRequest, reqUrl: string) => {
@@ -1342,6 +1343,10 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
                   pwMarcoOrigin: live?.pwMarcoOrigin ?? pwMarcoOrigin,
                 };
                 let finalUrl = unwrapVideoProxyUrl(reqUrl);
+                if (finalUrl.includes("pwgbstudy.ai.studio")) {
+                  xhr.open("GET", proxyUrl(finalUrl, liveOpts), true);
+                  return;
+                }
                 if (
                   live?.loadedBasePrefix &&
                   live?.basePrefix &&

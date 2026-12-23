@@ -992,25 +992,50 @@ async function resolveFastStreamCandidates(params: {
 
   // Priority Racer 0: pwgbstudy.ai.studio dynamic HLS stream (per videoId, batchId, subjectId)
   const resolvePwGbStudy = async (): Promise<FastCandidate> => {
-    const qs = new URLSearchParams();
-    if (batchId) qs.set("batchId", batchId);
-    if (effectiveSubjectId) qs.set("subjectId", effectiveSubjectId);
-    const gbUrl = `https://pwgbstudy.ai.studio/api/stream/${encodeURIComponent(lectureId)}/index.m3u8${qs.toString() ? `?${qs.toString()}` : ""}`;
-    const resp = await fetch(gbUrl, {
-      headers: {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-        Accept: "application/vnd.apple.mpegurl, text/plain, */*",
-        Origin: "https://pwgbstudy.ai.studio",
-        Referer: "https://pwgbstudy.ai.studio/",
-      },
-      signal: AbortSignal.timeout(14_000),
-    });
-    if (!resp.ok) throw new Error(`pwgbstudy HTTP ${resp.status}`);
-    const body = await resp.text();
-    if (!body.includes("#EXTM3U")) throw new Error("pwgbstudy non-HLS response");
+    const attemptFetch = async (subjId: string, timeoutMs: number) => {
+      const qs = new URLSearchParams();
+      if (batchId) qs.set("batchId", batchId);
+      if (subjId) qs.set("subjectId", subjId);
+      const gbUrl = `https://pwgbstudy.ai.studio/api/stream/${encodeURIComponent(lectureId)}/index.m3u8${qs.toString() ? `?${qs.toString()}` : ""}`;
+      const resp = await fetch(gbUrl, {
+        headers: {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+          Accept: "application/vnd.apple.mpegurl, text/plain, */*",
+          Origin: "https://pwgbstudy.ai.studio",
+          Referer: "https://pwgbstudy.ai.studio/",
+        },
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      if (!resp.ok) {
+        const err: any = new Error(`pwgbstudy HTTP ${resp.status}`);
+        err.status = resp.status;
+        throw err;
+      }
+      const body = await resp.text();
+      if (!body.includes("#EXTM3U")) throw new Error("pwgbstudy non-HLS response");
+      return { gbUrl, body };
+    };
+
+    const primarySubj = effectiveSubjectId || lectureId;
+    let found: { gbUrl: string; body: string } | null = null;
+    try {
+      found = await attemptFetch(primarySubj, 18_000);
+    } catch (err: any) {
+      if (err?.status === 400) throw err;
+      // Cold upstream warmup can return a transient 404 or timeout; retry once using lectureId as subjectId
+      await new Promise((r) => setTimeout(r, 250));
+      found = await attemptFetch(lectureId, 12_000);
+    }
+
     const now = Date.now();
+    putMediaCache(found.gbUrl, {
+      status: 200,
+      contentType: "application/vnd.apple.mpegurl",
+      body: Buffer.from(found.body, "utf8"),
+      expiresAt: now + 60_000,
+    });
     return {
-      url: gbUrl,
+      url: found.gbUrl,
       clearKeys: null,
       format: "hls",
       title: title || "Lecture",

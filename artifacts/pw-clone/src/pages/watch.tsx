@@ -73,7 +73,11 @@ export default function Watch() {
     "";
   const sp = typeof window !== "undefined" ? new URLSearchParams(window.location.search) : null;
   const title = schedData?.topic || sp?.get("title") || "Lecture Video";
-  const poster = (schedData as any)?.image || sp?.get("poster") || "";
+  const poster =
+    (schedData as any)?.image ||
+    (schedData as any)?.videoDetails?.image ||
+    sp?.get("poster") ||
+    "";
 
   useEffect(() => {
     if (params.videoId) addStudyXp(2);

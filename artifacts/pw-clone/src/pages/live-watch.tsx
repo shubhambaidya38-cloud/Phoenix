@@ -126,10 +126,10 @@ async function fetchLiveStreamFromApi(params: {
   const primaryQs = `?batchId=${encodeURIComponent(batchId)}&subjectId=${encodeURIComponent(subjectId)}&childId=${encodeURIComponent(videoId)}&lectureId=${encodeURIComponent(videoId)}&scheduleId=${encodeURIComponent(videoId)}${titleQs}${refreshQs}`;
 
   try {
-    return await fetchEndpoint(`${PROXY_BASE}/pwmarco-stream-url${streamQs}`, 14_000);
+    return await fetchEndpoint(`${PROXY_BASE}/pwmarco-stream-url${streamQs}`, 22_000);
   } catch (err: any) {
     if (signal?.aborted) throw err;
-    return await fetchEndpoint(`${PROXY_BASE}/pwmarco-primary-stream${primaryQs}`, 14_000);
+    return await fetchEndpoint(`${PROXY_BASE}/pwmarco-primary-stream${primaryQs}`, 22_000);
   }
 }
 
