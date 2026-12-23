@@ -12,7 +12,7 @@
 import { useEffect } from "react";
 
 const BASE_SITE = typeof window !== "undefined" ? window.location.origin : "";
-const DEFAULT_OG_IMAGE = "/assets/aistudio/your-study-avatar-512_1__d7922f26.jpg";
+const DEFAULT_OG_IMAGE = "/assets/aistudio/your-study-avatar-512_1__3d5d9e59.webp";
 const SITE_SUFFIX = "YOUR STUDY";
 
 export interface PageMetaOptions {

@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { cn } from "@/lib/utils";
 
-export const SITE_FAVICON_URL = "/assets/aistudio/your-study-avatar-512_1__d7922f26.jpg";
+export const SITE_FAVICON_URL = "/assets/aistudio/your-study-avatar-512_1__3d5d9e59.webp";
 
 interface LazyImageProps extends React.ImgHTMLAttributes<HTMLImageElement> {
   fallbackText?: string;
