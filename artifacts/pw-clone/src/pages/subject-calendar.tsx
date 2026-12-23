@@ -4,6 +4,7 @@ import { motion, AnimatePresence } from "framer-motion";
 import { ChevronLeft, ChevronRight, Play, Clock, Calendar, BookOpen } from "lucide-react";
 import { Link } from "wouter";
 import { Layout } from "@/components/layout";
+import { SITE_FAVICON_URL } from "@/components/lazy-image";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useAllSubjectVideos, useBatchDetails, ContentItem } from "@/hooks/usePWApi";
 
@@ -243,13 +244,30 @@ export default function SubjectCalendar() {
                             <div className="group flex gap-4 p-3 bg-card border border-border/50 rounded-xl hover:border-primary/40 hover:bg-card/80 transition-all cursor-pointer">
                               {/* Thumbnail */}
                               <div className="relative w-32 sm:w-40 shrink-0 aspect-video rounded-lg overflow-hidden bg-muted">
-                                {thumb ? (
-                                  <img src={thumb} alt={title} loading="lazy" className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500" />
-                                ) : (
-                                  <div className="w-full h-full flex items-center justify-center">
-                                    <Play className="w-6 h-6 text-muted-foreground opacity-40" />
-                                  </div>
-                                )}
+                                <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-[#17131d] to-[#09090d]">
+                                  {thumb ? (
+                                    <img
+                                      src={thumb}
+                                      alt={title}
+                                      loading="lazy"
+                                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-500"
+                                      onError={(e) => {
+                                        const img = e.currentTarget;
+                                        if (img.dataset.fallbackApplied) return;
+                                        img.dataset.fallbackApplied = "1";
+                                        img.src = SITE_FAVICON_URL;
+                                        img.className = "h-[72%] aspect-square rounded-full object-cover shadow-md ring-2 ring-white/25";
+                                      }}
+                                    />
+                                  ) : (
+                                    <img
+                                      src={SITE_FAVICON_URL}
+                                      alt={title}
+                                      loading="lazy"
+                                      className="h-[72%] aspect-square rounded-full object-cover shadow-md ring-2 ring-white/25"
+                                    />
+                                  )}
+                                </div>
                                 <div className="absolute inset-0 bg-black/30 group-hover:bg-black/10 transition-colors flex items-center justify-center">
                                   <div className="w-8 h-8 rounded-full bg-primary/90 text-primary-foreground flex items-center justify-center opacity-0 scale-50 group-hover:opacity-100 group-hover:scale-100 transition-all duration-300">
                                     <Play className="w-3.5 h-3.5 fill-current" />

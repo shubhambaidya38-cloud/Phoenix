@@ -10,10 +10,13 @@ export default function DppQuiz() {
       scheduleId: sp.get("scheduleId") || "",
       testId: sp.get("testId") || "",
       subjectId: sp.get("subjectId") || "",
+      topicId: sp.get("topicId") || "",
       cohortId: sp.get("cohortId") || "",
       mappingId: sp.get("mappingId") || "",
       tag: sp.get("tag") || "Start",
       title: sp.get("title") || "DPP Quiz",
+      duration: Number(sp.get("duration") || 30) || 30,
+      backUrl: sp.get("backUrl") || "",
     };
   }, []);
 
@@ -22,17 +25,26 @@ export default function DppQuiz() {
     description: `Practice ${params.title} interactively with instant solutions on YOUR STUDY.`,
   });
 
+  const backHref =
+    params.backUrl ||
+    (params.batchId && params.subjectId && params.topicId
+      ? `/batch/${params.batchId}/subject/${params.subjectId}/topic/${params.topicId}?tab=DppQuiz`
+      : undefined);
+
   return (
     <TestRunner
       batchId={params.batchId}
       testId={params.testId}
       scheduleId={params.scheduleId}
       subjectId={params.subjectId}
+      topicId={params.topicId}
       cohortId={params.cohortId}
       mappingId={params.mappingId}
       testSource="BATCH_QUIZ"
       initialTag={params.tag}
       title={params.title}
+      durationMinutes={params.duration}
+      backHref={backHref}
       isQuiz
     />
   );

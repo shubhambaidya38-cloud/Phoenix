@@ -7,6 +7,7 @@ import { useEnrolledBatches } from "@/hooks/useEnrolledBatches";
 import { useVerifiedAccess } from "@/hooks/useAdmin";
 import { PdfViewerModal } from "@/components/PdfViewerModal";
 import { useToast } from "@/hooks/use-toast";
+import { SITE_FAVICON_URL } from "@/components/lazy-image";
 import { Skeleton } from "@/components/ui/skeleton";
 import { Button } from "@/components/ui/button";
 import {
@@ -85,6 +86,7 @@ function ScheduleCard({ item, batchName, now: _now }: ScheduleCardProps) {
   const { ensureAccessOrRedirect } = useVerifiedAccess();
   const { toast } = useToast();
   const [activePdf, setActivePdf] = useState<{ url: string; title: string } | null>(null);
+  const [thumbFailed, setThumbFailed] = useState(false);
   const status      = getLectureStatus(item);
   const kind        = getScheduleItemKind(item);
   const isVideo     = kind === "video";
@@ -179,20 +181,24 @@ function ScheduleCard({ item, batchName, now: _now }: ScheduleCardProps) {
 
         {/* Thumbnail */}
         <div className={`relative w-full h-40 overflow-hidden ${meta.bg}`}>
-          {/* Subject icon — always in background */}
-          <div className="absolute inset-0 flex items-center justify-center">
-            <div className={`w-20 h-20 rounded-2xl flex items-center justify-center ${meta.iconBg}`}>
-              {meta.iconEl}
+          {/* Favicon emblem — shown when live class photo is missing or fails to load */}
+          {(!thumbUrl || thumbFailed) && (
+            <div className="absolute inset-0 flex items-center justify-center">
+              <img
+                src={SITE_FAVICON_URL}
+                alt={subjectName}
+                className="w-24 h-24 rounded-full object-cover shadow-xl ring-2 ring-white/30"
+              />
             </div>
-          </div>
+          )}
 
           {/* Real thumbnail on top */}
-          {thumbUrl && (
+          {thumbUrl && !thumbFailed && (
             <img
               src={thumbUrl}
               alt={subjectName}
               className="absolute inset-0 w-full h-full object-cover object-top"
-              onError={e => { (e.currentTarget as HTMLImageElement).style.display = "none"; }}
+              onError={() => setThumbFailed(true)}
             />
           )}
 

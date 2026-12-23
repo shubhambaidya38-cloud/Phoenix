@@ -11,6 +11,7 @@ import {
   ChevronRight,
   Clock,
   Eraser,
+  FileText,
   Flag,
   HelpCircle,
   LayoutGrid,
@@ -23,6 +24,7 @@ import {
   RefreshCw,
   RotateCcw,
   Send,
+  Sparkles,
   Trophy,
   X,
   XCircle,
@@ -39,6 +41,10 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 import { apiUrl } from "@/lib/apiUrl";
+import { PdfViewerModal } from "@/components/PdfViewerModal";
+import { DppPdfQuizPlayer } from "@/components/DppPdfQuizPlayer";
+import { getPdfUrl, resolvePdfUrl } from "@/hooks/usePWApi";
+import { PW_API as API_BASE } from "@/lib/pwApiStore";
 
 export interface PwImageAsset {
   _id?: string;
@@ -145,6 +151,7 @@ export interface TestRunnerProps {
   testId: string;
   scheduleId?: string;
   subjectId?: string;
+  topicId?: string;
   cohortId?: string;
   mappingId?: string;
   testSource?: string;
@@ -294,6 +301,7 @@ export function TestRunner({
   testId,
   scheduleId = "",
   subjectId = "",
+  topicId = "",
   cohortId = "",
   mappingId = "",
   testSource = "BATCH_TEST_SERIES",
@@ -312,8 +320,15 @@ export function TestRunner({
     code?: string;
     details?: any;
     instructions?: any;
+    dppPdf?: { url: string; title?: string } | null;
   } | null>(null);
   const [paper, setPaper] = useState<StartResponseData | null>(null);
+  const [dppQuizFallback, setDppQuizFallback] = useState<{
+    url: string;
+    title: string;
+    expectedQuestions?: number;
+    durationMinutes?: number;
+  } | null>(null);
 
   // Navigation & interaction state
   const [activeSecIdx, setActiveSecIdx] = useState(0);
@@ -339,6 +354,9 @@ export function TestRunner({
   const [answerKey, setAnswerKey] = useState<Record<string, TestAnswerEntry>>({});
   const [reviewFilter, setReviewFilter] = useState<"all" | "correct" | "incorrect" | "unattempted">("all");
   const [infoTab, setInfoTab] = useState<"instructions" | "syllabus">("syllabus");
+  const [dppPdfLoading, setDppPdfLoading] = useState(false);
+  const [dppPdfError, setDppPdfError] = useState<string | null>(null);
+  const [activeDppPdf, setActiveDppPdf] = useState<{ url: string; title: string } | null>(null);
 
   const goBack = useCallback(() => {
     if (backHref) {
@@ -362,6 +380,7 @@ export function TestRunner({
 
       setLoading(true);
       setErrorState(null);
+      setDppQuizFallback(null);
       try {
         const qs = new URLSearchParams({
           batchId,
@@ -371,19 +390,33 @@ export function TestRunner({
         });
         if (scheduleId) qs.set("scheduleId", scheduleId);
         if (subjectId) qs.set("subjectId", subjectId);
+        if (topicId) qs.set("topicId", topicId);
+        if (title) qs.set("title", title);
         if (cohortId) qs.set("cohortId", cohortId);
-        if (mappingId) qs.set("mappingId", mappingId);
+        if (mappingId && /^[a-f0-9]{24}$/i.test(mappingId)) qs.set("mappingId", mappingId);
         if (forceRefresh) qs.set("forceRefresh", "1");
 
         const res = await fetch(apiUrl(`/test-start?${qs.toString()}`));
         const json = await res.json().catch(() => null);
 
         if (!res.ok || !json?.success || !Array.isArray(json?.data?.sections)) {
+          const pdfCandidate = json?.dppPdf?.url ? json.dppPdf : null;
+          if (isQuiz && pdfCandidate?.url) {
+            setDppQuizFallback({
+              url: pdfCandidate.url,
+              title: title || pdfCandidate.title || json?.details?.name || "DPP Quiz",
+              expectedQuestions: Number(json?.details?.totalQuestions || 0) || undefined,
+              durationMinutes: Number(json?.details?.maxDuration || durationMinutes || 30) || 30,
+            });
+            setLoading(false);
+            return;
+          }
           setErrorState({
             message: json?.error || "Unable to load this test right now.",
             code: json?.code,
             details: json?.details,
             instructions: json?.instructions,
+            dppPdf: pdfCandidate,
           });
           setLoading(false);
           return;
@@ -427,12 +460,91 @@ export function TestRunner({
         setLoading(false);
       }
     },
-    [batchId, testId, scheduleId, subjectId, cohortId, mappingId, testSource, initialTag, durationMinutes, isQuiz],
+    [batchId, testId, scheduleId, subjectId, topicId, title, cohortId, mappingId, testSource, initialTag, durationMinutes, isQuiz],
   );
 
   useEffect(() => {
     void loadTest(false);
   }, [loadTest]);
+
+  const handleOpenMatchingDppPdf = useCallback(async () => {
+    if (!batchId || !subjectId || !topicId || dppPdfLoading) return;
+    setDppPdfLoading(true);
+    setDppPdfError(null);
+    try {
+      const notesUrl = `${API_BASE}/v2/batches/${encodeURIComponent(batchId)}/subject/${encodeURIComponent(subjectId)}/contents?page=1&contentType=DppNotes&tag=${encodeURIComponent(topicId)}`;
+      const res = await fetch(notesUrl);
+      const json = await res.json().catch(() => null);
+      const items = Array.isArray(json?.data) ? json.data : [];
+
+      const dppMatch = (title || "").match(/DPP\s*(\d+)/i);
+      const targetNum = dppMatch ? dppMatch[1] : null;
+
+      let chosenNote: any = null;
+      let chosenHw: any = null;
+      let chosenAtt: any = null;
+      for (const noteItem of items) {
+        const hws = Array.isArray(noteItem?.homeworkIds) ? noteItem.homeworkIds : [];
+        for (const hw of hws) {
+          const atts = Array.isArray(hw?.attachmentIds) ? hw.attachmentIds : [];
+          if (!atts.length) continue;
+          const label = `${String(hw?.topic || "")} ${String(atts[0]?.name || "")}`;
+          if (targetNum && new RegExp(`DPP\\s*[-:#]?\\s*0*${targetNum}(?!\\d)`, "i").test(label)) {
+            chosenNote = noteItem;
+            chosenHw = hw;
+            chosenAtt = atts[0];
+            break;
+          }
+          if (!chosenAtt && noteItem?._id === scheduleId) {
+            chosenNote = noteItem;
+            chosenHw = hw;
+            chosenAtt = atts[0];
+          }
+        }
+        if (chosenAtt && targetNum) break;
+      }
+
+      if (!chosenAtt && items[0]?.homeworkIds?.[0]?.attachmentIds?.[0]) {
+        chosenNote = items[0];
+        chosenHw = items[0].homeworkIds[0];
+        chosenAtt = chosenHw.attachmentIds[0];
+      }
+
+      if (!chosenAtt) {
+        setDppPdfError("No matching DPP PDF was found for this topic yet.");
+        return;
+      }
+
+      const directUrl = getPdfUrl(chosenAtt);
+      if (directUrl) {
+        setActiveDppPdf({
+          url: directUrl,
+          title: chosenAtt.name || chosenHw?.topic || title || "DPP PDF",
+        });
+        return;
+      }
+
+      const resolved = await resolvePdfUrl(
+        batchId,
+        subjectId,
+        chosenNote?._id || scheduleId,
+        chosenHw?._id,
+        chosenAtt._id,
+      );
+      if (resolved) {
+        setActiveDppPdf({
+          url: resolved,
+          title: chosenAtt.name || title || "DPP PDF",
+        });
+        return;
+      }
+      setDppPdfError("The matching DPP PDF could not be resolved right now.");
+    } catch {
+      setDppPdfError("Failed to look up the matching DPP PDF.");
+    } finally {
+      setDppPdfLoading(false);
+    }
+  }, [batchId, subjectId, topicId, scheduleId, title, dppPdfLoading]);
 
   useEffect(() => {
     const onFs = () => setIsFullscreen(Boolean(document.fullscreenElement));
@@ -739,6 +851,20 @@ export function TestRunner({
     );
   }
 
+  // ── In-Site Interactive DPP PDF Quiz Player (when native JSON is locked) ─
+  if (dppQuizFallback?.url) {
+    return (
+      <DppPdfQuizPlayer
+        pdfUrl={dppQuizFallback.url}
+        title={dppQuizFallback.title}
+        durationMinutes={dppQuizFallback.durationMinutes}
+        expectedQuestions={dppQuizFallback.expectedQuestions}
+        onBack={goBack}
+        onRetryNative={() => void loadTest(true)}
+      />
+    );
+  }
+
   // ── Error / Locked Test Screen ────────────────────────────────────────────
   if (errorState || !paper) {
     const details = errorState?.details;
@@ -808,16 +934,53 @@ export function TestRunner({
             )}
 
             <div className="flex flex-wrap items-center gap-3 pt-1">
-              <Button onClick={() => void loadTest(true)} className="gap-2 cursor-pointer">
+              {isQuiz && batchId && subjectId && topicId && (
+                <Button
+                  onClick={() => void handleOpenMatchingDppPdf()}
+                  disabled={dppPdfLoading}
+                  className="gap-2 cursor-pointer"
+                >
+                  {dppPdfLoading ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <FileText className="w-4 h-4" />
+                  )}
+                  Open DPP PDF
+                </Button>
+              )}
+              {isQuiz && (
+                <Button
+                  variant="secondary"
+                  onClick={() => setLocation("/batch/infinite-practice")}
+                  className="gap-2 cursor-pointer"
+                >
+                  <Sparkles className="w-4 h-4" />
+                  Interactive Practice
+                </Button>
+              )}
+              <Button
+                variant={isQuiz && batchId && subjectId && topicId ? "outline" : "default"}
+                onClick={() => void loadTest(true)}
+                className="gap-2 cursor-pointer"
+              >
                 <RefreshCw className="w-4 h-4" />
                 Try Again
               </Button>
               <Button variant="outline" onClick={goBack} className="gap-2 cursor-pointer">
                 <ArrowLeft className="w-4 h-4" />
-                Return to Batch
+                {backHref ? "Return to DPP List" : "Return to Batch"}
               </Button>
             </div>
+            {dppPdfError && (
+              <p className="text-xs text-destructive pt-1">{dppPdfError}</p>
+            )}
           </div>
+          <PdfViewerModal
+            open={Boolean(activeDppPdf)}
+            url={activeDppPdf?.url ?? null}
+            title={activeDppPdf?.title}
+            onClose={() => setActiveDppPdf(null)}
+          />
 
           {(syllabusHtml || instrHtml) && (
             <div className="bg-card border border-border rounded-2xl overflow-hidden">

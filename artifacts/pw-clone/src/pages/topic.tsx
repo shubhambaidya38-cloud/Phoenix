@@ -15,6 +15,7 @@ import {
   Topic as TopicType,
 } from "@/hooks/usePWApi";
 import { Layout } from "@/components/layout";
+import { SITE_FAVICON_URL } from "@/components/lazy-image";
 import { PdfViewerModal } from "@/components/PdfViewerModal";
 import { Link, useParams, useLocation } from "wouter";
 import { motion, AnimatePresence } from "framer-motion";
@@ -690,21 +691,33 @@ function LectureRowCard({
         onClick={() => addStudyXp(2)}
         className="relative w-28 sm:w-36 aspect-video rounded-xl overflow-hidden flex-shrink-0 bg-secondary block"
       >
-        {thumb ? (
-          <img
-            src={thumb}
-            alt={title}
-            loading="lazy"
-            referrerPolicy="no-referrer"
-            className={`w-full h-full object-cover transition-transform duration-300 group-hover:scale-105 ${
-              done ? "opacity-60" : ""
-            }`}
-          />
-        ) : (
-          <div className="w-full h-full bg-gradient-to-br from-secondary to-card flex items-center justify-center">
-            <Play className="w-6 h-6 text-muted-foreground/50" />
-          </div>
-        )}
+        <div className="w-full h-full bg-gradient-to-br from-[#17131d] to-[#09090d] flex items-center justify-center">
+          {thumb ? (
+            <img
+              src={thumb}
+              alt={title}
+              loading="lazy"
+              referrerPolicy="no-referrer"
+              className={`w-full h-full object-cover transition-transform duration-300 group-hover:scale-105 ${
+                done ? "opacity-60" : ""
+              }`}
+              onError={(e) => {
+                const img = e.currentTarget;
+                if (img.dataset.fallbackApplied) return;
+                img.dataset.fallbackApplied = "1";
+                img.src = SITE_FAVICON_URL;
+                img.className = `h-[72%] aspect-square rounded-full object-cover shadow-md ring-2 ring-white/25 ${done ? "opacity-60" : ""}`;
+              }}
+            />
+          ) : (
+            <img
+              src={SITE_FAVICON_URL}
+              alt={title}
+              loading="lazy"
+              className={`h-[72%] aspect-square rounded-full object-cover shadow-md ring-2 ring-white/25 ${done ? "opacity-60" : ""}`}
+            />
+          )}
+        </div>
 
         <div className="absolute inset-0 bg-black/20 group-hover:bg-black/10 transition-colors flex items-center justify-center">
           <div className="w-9 h-9 sm:w-11 sm:h-11 rounded-full bg-primary text-primary-foreground flex items-center justify-center shadow-lg group-hover:scale-105 transition-transform">
@@ -957,16 +970,24 @@ function DppQuizTabContent({
     const details = item.dppQuizDetails;
     const test = details?.test;
     if (!test?._id) return;
+    const realMappingId =
+      details.testStudentMapping?._id && /^[a-f0-9]{24}$/i.test(details.testStudentMapping._id)
+        ? details.testStudentMapping._id
+        : "";
+    const backUrl = `/batch/${batchId}/subject/${subjectId}/topic/${topicId}?tab=DppQuiz`;
     const params = new URLSearchParams({
       batchId,
       subjectId,
+      topicId,
       scheduleId: details.scheduleId || item._id,
       testId: test._id,
-      mappingId: item._id || "",
       tag: details.tag || "Start",
       isFreeTest: String(Boolean(details.isFree)),
       title: test.name || "DPP Quiz",
+      duration: String(test.maxDuration || 30),
+      backUrl,
     });
+    if (realMappingId) params.set("mappingId", realMappingId);
     if (cohortId) params.set("cohortId", cohortId);
     setLocation(`/dpp-quiz?${params.toString()}`);
   };
@@ -1037,10 +1058,12 @@ export default function Topic() {
     subjectId: string;
     topicId: string;
   }>();
-  const [activeTab, setActiveTab] = useState<TabKey>("videos");
-  const [activePdf, setActivePdf] = useState<{ url: string; title: string } | null>(null);
-
   const sp = new URLSearchParams(window.location.search);
+  const tabParam = sp.get("tab") as TabKey | null;
+  const validTabKeys: TabKey[] = ["videos", "notes", "DppNotes", "DppQuiz"];
+  const initialTab: TabKey = tabParam && validTabKeys.includes(tabParam) ? tabParam : "videos";
+  const [activeTab, setActiveTab] = useState<TabKey>(initialTab);
+  const [activePdf, setActivePdf] = useState<{ url: string; title: string } | null>(null);
   const fromMix = sp.get("fromMix") ?? "";
   const safeDecode = (s: string) => {
     try {

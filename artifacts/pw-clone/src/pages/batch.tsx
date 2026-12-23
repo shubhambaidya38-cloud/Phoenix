@@ -3,7 +3,7 @@ import { usePageMeta, breadcrumbSchema, courseSchema } from "@/hooks/usePageMeta
 import { useBatchDetails, useTodaysSchedule, useBatchTests, useTestInstructions, getScheduleItemKind, getPdfUrl, resolvePdfUrl, type ScheduleItem, type Batch, type Test } from "@/hooks/usePWApi";
 import { useEnrolledBatches } from "@/hooks/useEnrolledBatches";
 import { Layout } from "@/components/layout";
-import { LazyImage } from "@/components/lazy-image";
+import { LazyImage, SITE_FAVICON_URL } from "@/components/lazy-image";
 import { Link, useLocation, useParams } from "wouter";
 import { motion, AnimatePresence } from "framer-motion";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -89,6 +89,7 @@ function LiveScheduleCard({ item }: { item: ScheduleItem }) {
   const { ensureAccessOrRedirect } = useVerifiedAccess();
   const { toast } = useToast();
   const [activePdf, setActivePdf] = useState<{ url: string; title: string } | null>(null);
+  const [thumbFailed, setThumbFailed] = useState(false);
   const status    = getLectureStatus(item);
   const kind      = getScheduleItemKind(item);
   const isVideo   = kind === "video";
@@ -187,20 +188,24 @@ function LiveScheduleCard({ item }: { item: ScheduleItem }) {
 
         {/* ── Thumbnail ── */}
         <div className={`relative w-full h-40 overflow-hidden ${meta.bg}`}>
-          {/* Subject icon — always in background */}
-          <div className="absolute inset-0 flex items-center justify-center">
-            <div className={`w-20 h-20 rounded-2xl flex items-center justify-center ${meta.iconBg}`}>
-              {meta.iconEl}
+          {/* Favicon emblem — shown when live class photo is missing or fails to load */}
+          {(!thumbUrl || thumbFailed) && (
+            <div className="absolute inset-0 flex items-center justify-center">
+              <img
+                src={SITE_FAVICON_URL}
+                alt={subjectName}
+                className="w-24 h-24 rounded-full object-cover shadow-xl ring-2 ring-white/30"
+              />
             </div>
-          </div>
+          )}
 
-          {/* Real thumbnail on top (hides on error, icon shows through) */}
-          {thumbUrl && (
+          {/* Real thumbnail on top */}
+          {thumbUrl && !thumbFailed && (
             <img
               src={thumbUrl}
               alt={subjectName}
               className="absolute inset-0 w-full h-full object-cover object-top"
-              onError={e => { (e.currentTarget as HTMLImageElement).style.display = "none"; }}
+              onError={() => setThumbFailed(true)}
             />
           )}
 
@@ -942,16 +947,12 @@ export default function Batch() {
                     className="group flex items-center gap-4 px-4 py-3.5 rounded-[18px] bg-card border border-border/80 hover:border-primary hover:bg-card/90 focus-visible:outline-none focus-visible:border-primary transition-all duration-150 cursor-pointer min-w-0"
                   >
                     <div className="relative w-12 h-12 rounded-xl bg-secondary border border-border/50 overflow-hidden flex-shrink-0 flex items-center justify-center">
-                      {subject.imageId ? (
-                        <LazyImage
-                          src={imageUrl!}
-                          alt={subject.subject}
-                          fallbackText={subject.subject?.[0] || "S"}
-                          className="w-full h-full object-cover"
-                        />
-                      ) : (
-                        <BookOpen className="w-5 h-5 text-primary" />
-                      )}
+                      <LazyImage
+                        src={imageUrl}
+                        alt={subject.subject}
+                        fallbackText={subject.subject?.[0] || "S"}
+                        className="w-full h-full object-cover"
+                      />
                     </div>
 
                     <div className="flex-1 min-w-0">

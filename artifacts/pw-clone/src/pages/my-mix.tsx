@@ -3,6 +3,7 @@ import { usePageMeta } from "@/hooks/usePageMeta";
 import { Link, useParams } from "wouter";
 import { motion, AnimatePresence } from "framer-motion";
 import { Layout } from "@/components/layout";
+import { SITE_FAVICON_URL } from "@/components/lazy-image";
 import { Button } from "@/components/ui/button";
 import { useCustomBatches, MixBatch } from "@/hooks/useCustomBatches";
 import {
@@ -15,13 +16,18 @@ import {
 import { BookOpen, FlaskConical, Plus, Trash2, User, PlayCircle, Pencil, ArrowLeft, Layers } from "lucide-react";
 
 function SubjectAvatar({ imageUrl, name }: { imageUrl?: string; name: string }) {
-  if (imageUrl) {
-    return <img src={imageUrl} alt={name} className="w-full h-full object-cover" onError={e => { (e.target as HTMLImageElement).style.display = "none"; }} />;
-  }
   return (
-    <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-secondary to-background">
-      <BookOpen className="w-6 h-6 text-muted-foreground" />
-    </div>
+    <img
+      src={imageUrl || SITE_FAVICON_URL}
+      alt={name}
+      className="w-full h-full object-cover"
+      onError={(e) => {
+        const img = e.currentTarget;
+        if (img.dataset.fallbackApplied) return;
+        img.dataset.fallbackApplied = "1";
+        img.src = SITE_FAVICON_URL;
+      }}
+    />
   );
 }
 

@@ -71,6 +71,9 @@ let latestPwMarcoCookie = "";
 
 function rewriteM3u8Manifest(manifestText: string, baseHref: string, cookieStr?: string): string {
   const isPwMarco = baseHref.includes("pwmarco");
+  const isPwGbStudy = baseHref.includes("pwgbstudy.ai.studio");
+  const shouldProxy = isPwMarco || isPwGbStudy;
+  const ckSuffix = isPwMarco && cookieStr ? `&ck=${encodeURIComponent(cookieStr)}` : "";
   return manifestText
     .split(/\r?\n/)
     .map((line) => {
@@ -80,8 +83,8 @@ function rewriteM3u8Manifest(manifestText: string, baseHref: string, cookieStr?:
         return line.replace(/URI="([^"]+)"/g, (_m, uri) => {
           try {
             const abs = new URL(uri, baseHref).href;
-            if (isPwMarco) {
-              return `URI="/api/proxy?url=${encodeURIComponent(abs)}${cookieStr ? `&ck=${encodeURIComponent(cookieStr)}` : ""}"`;
+            if (shouldProxy) {
+              return `URI="/api/proxy?url=${encodeURIComponent(abs)}${ckSuffix}"`;
             }
             return `URI="${abs}"`;
           } catch {
@@ -91,8 +94,8 @@ function rewriteM3u8Manifest(manifestText: string, baseHref: string, cookieStr?:
       }
       try {
         const abs = new URL(trimmed, baseHref).href;
-        if (isPwMarco) {
-          return `/api/proxy?url=${encodeURIComponent(abs)}${cookieStr ? `&ck=${encodeURIComponent(cookieStr)}` : ""}`;
+        if (shouldProxy) {
+          return `/api/proxy?url=${encodeURIComponent(abs)}${ckSuffix}`;
         }
         return abs;
       } catch {
@@ -138,6 +141,7 @@ const CDN_HOSTS = [
   "aryavidya.cc",
   "stream.aryavidya.cc",
   "vidcloud.eu.org",
+  "pwgbstudy.ai.studio",
 ];
 const PDF_HOSTS = [
   "static.pw.live",
@@ -986,32 +990,84 @@ async function resolveFastStreamCandidates(params: {
 
   const racers: Promise<FastCandidate>[] = [];
 
+  // Priority Racer 0: pwgbstudy.ai.studio dynamic HLS stream (per videoId, batchId, subjectId)
+  const resolvePwGbStudy = async (): Promise<FastCandidate> => {
+    const qs = new URLSearchParams();
+    if (batchId) qs.set("batchId", batchId);
+    if (effectiveSubjectId) qs.set("subjectId", effectiveSubjectId);
+    const gbUrl = `https://pwgbstudy.ai.studio/api/stream/${encodeURIComponent(lectureId)}/index.m3u8${qs.toString() ? `?${qs.toString()}` : ""}`;
+    const resp = await fetch(gbUrl, {
+      headers: {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+        Accept: "application/vnd.apple.mpegurl, text/plain, */*",
+        Origin: "https://pwgbstudy.ai.studio",
+        Referer: "https://pwgbstudy.ai.studio/",
+      },
+      signal: AbortSignal.timeout(14_000),
+    });
+    if (!resp.ok) throw new Error(`pwgbstudy HTTP ${resp.status}`);
+    const body = await resp.text();
+    if (!body.includes("#EXTM3U")) throw new Error("pwgbstudy non-HLS response");
+    const now = Date.now();
+    return {
+      url: gbUrl,
+      clearKeys: null,
+      format: "hls",
+      title: title || "Lecture",
+      source: "pwgbstudy",
+      expiresAt: now + 2 * 60 * 60_000,
+      expiresInMs: 2 * 60 * 60_000,
+      refreshInMs: 30 * 60_000,
+    };
+  };
+
   // Racer 1: Configured Own PW Tokens (instant if enrolled)
-  if (batchId && lectureId) {
-    racers.push(
-      (async () => {
-        const own = await resolveWithOwnPwTokens({
-          batchId,
-          childId: lectureId,
-          videoId: lectureId,
-          forceRefresh,
-        });
-        if (!own?.url) throw new Error("own-token unavailable");
-        const now = Date.now();
-        const expiresInMs = own.signatureExpireAt ? Math.max(0, own.signatureExpireAt - now) : null;
-        return {
-          url: own.url,
-          clearKeys: null,
-          format: own.container === "DASH" ? "dash" : "hls",
-          title: title || "Lecture",
-          source: own.source,
-          expiresAt: own.signatureExpireAt ?? null,
-          expiresInMs,
-          refreshInMs: expiresInMs ? Math.max(15_000, Math.min(90_000, expiresInMs - 30_000)) : null,
-          signatureExpireAt: own.signatureExpireAt ?? null,
-        };
-      })(),
-    );
+  const ownTokenPromise: Promise<FastCandidate> | null =
+    batchId && lectureId
+      ? (async () => {
+          const own = await resolveWithOwnPwTokens({
+            batchId,
+            childId: lectureId,
+            videoId: lectureId,
+            forceRefresh,
+          });
+          if (!own?.url) throw new Error("own-token unavailable");
+          const now = Date.now();
+          const expiresInMs = own.signatureExpireAt ? Math.max(0, own.signatureExpireAt - now) : null;
+          return {
+            url: own.url,
+            clearKeys: null,
+            format: own.container === "DASH" ? "dash" : "hls",
+            title: title || "Lecture",
+            source: own.source,
+            expiresAt: own.signatureExpireAt ?? null,
+            expiresInMs,
+            refreshInMs: expiresInMs ? Math.max(15_000, Math.min(90_000, expiresInMs - 30_000)) : null,
+            signatureExpireAt: own.signatureExpireAt ?? null,
+          };
+        })()
+      : null;
+
+  // Try configured own PW tokens + pwgbstudy.ai.studio first (so dead 403 mirrors never win the race)
+  if (!preferredSource || preferredSource === "pwgbstudy" || preferredSource === "own-token") {
+    const primaryChecks: Promise<FastCandidate>[] = [resolvePwGbStudy()];
+    if (ownTokenPromise) primaryChecks.push(ownTokenPromise);
+    try {
+      const primaryWinner = await Promise.any(primaryChecks);
+      const nowDone = Date.now();
+      FAST_STREAM_CACHE.set(cacheKey, {
+        result: primaryWinner,
+        cachedAt: nowDone,
+        expiresAt: nowDone + 5 * 60_000,
+      });
+      return primaryWinner;
+    } catch {
+      // Fall through to remaining legacy resolvers if both own-token and pwgbstudy fail
+    }
+  }
+
+  if (ownTokenPromise && preferredSource && preferredSource !== "pwgbstudy" && preferredSource !== "own-token") {
+    racers.push(ownTokenPromise);
   }
 
   // Racer 2: web.pwmarco.xyz /api/lecture-stream with guest session cookie (~1.2s–5s)
@@ -1376,7 +1432,10 @@ proxyRouter.get("/pwmarco-primary-stream", async (req, res) => {
       forceRefresh,
       preferredSource: preferredSource || undefined,
     });
-    const ck = resolved.sessionCookie || latestPwMarcoCookie || (await getPwMarcoGuestCookie());
+    const ck =
+      resolved.source === "pwgbstudy"
+        ? ""
+        : resolved.sessionCookie || latestPwMarcoCookie || (await getPwMarcoGuestCookie());
     res.json({
       success: true,
       data: {
@@ -2498,13 +2557,16 @@ proxyRouter.get("/proxy", async (req, res) => {
     return;
   }
 
+  const isPwGbStudyTarget =
+    parsed.hostname === "pwgbstudy.ai.studio" || parsed.hostname.endsWith(".pwgbstudy.ai.studio");
   const isPwMarcoTarget =
-    (pwMarcoHost && parsed.hostname === pwMarcoHost) ||
-    parsed.hostname.includes("pwmarco") ||
-    parsed.pathname.includes("/recorded-stream/") ||
-    parsed.pathname.includes("/api/ls/") ||
-    parsed.pathname.includes("/api/lm/") ||
-    parsed.pathname.includes("/api/media/");
+    !isPwGbStudyTarget &&
+    ((pwMarcoHost && parsed.hostname === pwMarcoHost) ||
+      parsed.hostname.includes("pwmarco") ||
+      parsed.pathname.includes("/recorded-stream/") ||
+      parsed.pathname.includes("/api/ls/") ||
+      parsed.pathname.includes("/api/lm/") ||
+      parsed.pathname.includes("/api/media/"));
 
   applySiteCors(req, res);
   res.setHeader("Access-Control-Allow-Methods", "GET, HEAD, OPTIONS");
@@ -2595,7 +2657,16 @@ proxyRouter.get("/proxy", async (req, res) => {
     const isSignedCf =
       rawUrl.includes("cloudfront.net") &&
       (rawUrl.includes("Signature=") || rawUrl.includes("Policy="));
-    const variants: Record<string, string>[] = isPwMarcoTarget
+    const variants: Record<string, string>[] = isPwGbStudyTarget
+      ? [
+        {
+          "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+          "Origin": parsed.origin,
+          "Referer": `${parsed.origin}/`,
+          "Accept": "*/*",
+        },
+      ]
+      : isPwMarcoTarget
       ? [
         {
           "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
@@ -2611,7 +2682,7 @@ proxyRouter.get("/proxy", async (req, res) => {
           ? [CDN_HEADER_VARIANTS[2], CDN_HEADER_VARIANTS[0], CDN_HEADER_VARIANTS[1], CDN_HEADER_VARIANTS[3]]
           : CDN_HEADER_VARIANTS;
 
-    const fetchTimeoutMs = isPwMarcoTarget ? 45_000 : 25_000;
+    const fetchTimeoutMs = isPwMarcoTarget ? 45_000 : isPwGbStudyTarget ? 30_000 : 25_000;
     const fetchWithVariant = async (baseHeaders: Record<string, string>) => {
       const headers: Record<string, string> = { ...baseHeaders };
       // Note: pwmarco /api/lm/ segments return 502 on Range requests — always fetch full segment cleanly
@@ -2682,21 +2753,23 @@ proxyRouter.get("/proxy", async (req, res) => {
 
     if (upstream.status < 300 && isHlsManifest) {
       const m3u8Text = await upstream.text();
-      const isLivePlaylist = !m3u8Text.includes("#EXT-X-ENDLIST");
-      const segs = extractM3u8Segments(m3u8Text, parsed.href);
-      if (segs.length > 0) {
-        const indexedSegs = isLivePlaylist && segs.length > 60 ? segs.slice(-60) : segs;
-        MANIFEST_SEGMENTS_INDEX.set(parsed.href, {
-          orderedSegments: indexedSegs,
-          cookie: effectiveCookie,
-          expiresAt: Date.now() + 10 * 60_000,
-        });
-        for (const s of indexedSegs) SEGMENT_TO_MANIFEST.set(s, parsed.href);
-        const warmTargets = isLivePlaylist ? segs.slice(-2) : segs.slice(0, 2);
-        for (const target of warmTargets) {
-          if (!target.toLowerCase().includes(".m3u8")) {
-            if (!getMediaCache(target) && !MEDIA_INFLIGHT.has(target)) {
-              void prefetchBinaryAsset(target, effectiveCookie);
+      if (!isPwGbStudyTarget) {
+        const isLivePlaylist = !m3u8Text.includes("#EXT-X-ENDLIST");
+        const segs = extractM3u8Segments(m3u8Text, parsed.href);
+        if (segs.length > 0) {
+          const indexedSegs = isLivePlaylist && segs.length > 60 ? segs.slice(-60) : segs;
+          MANIFEST_SEGMENTS_INDEX.set(parsed.href, {
+            orderedSegments: indexedSegs,
+            cookie: effectiveCookie,
+            expiresAt: Date.now() + 10 * 60_000,
+          });
+          for (const s of indexedSegs) SEGMENT_TO_MANIFEST.set(s, parsed.href);
+          const warmTargets = isLivePlaylist ? segs.slice(-2) : segs.slice(0, 2);
+          for (const target of warmTargets) {
+            if (!target.toLowerCase().includes(".m3u8")) {
+              if (!getMediaCache(target) && !MEDIA_INFLIGHT.has(target)) {
+                void prefetchBinaryAsset(target, effectiveCookie);
+              }
             }
           }
         }
@@ -2704,7 +2777,7 @@ proxyRouter.get("/proxy", async (req, res) => {
       res.status(upstream.status);
       res.setHeader("Content-Type", "application/vnd.apple.mpegurl");
       res.setHeader("Cache-Control", "no-store");
-      res.end(rewriteM3u8Manifest(m3u8Text, parsed.href, effectiveCookie));
+      res.end(rewriteM3u8Manifest(m3u8Text, parsed.href, isPwGbStudyTarget ? undefined : effectiveCookie));
       return;
     }
 
@@ -3433,6 +3506,8 @@ proxyRouter.all("/test-start", async (req, res) => {
     const scheduleId = String(input.scheduleId || "").trim();
     const subjectId = String(input.subjectId || "").trim();
     const cohortId = String(input.cohortId || "").trim();
+    const topicId = String(input.topicId || "").trim();
+    const quizTitle = String(input.title || "").trim();
     const mappingId = String(input.mappingId || "").trim();
     const requestedSource = String(input.testSource || "").trim();
     const requestedType = String(input.type || "").trim();
@@ -3469,12 +3544,14 @@ proxyRouter.all("/test-start", async (req, res) => {
       new Set([requestedType || "Start", "Start", "Resume", "Reattempt"]),
     );
 
+    const safeMappingId = /^[a-f0-9]{24}$/i.test(mappingId) ? mappingId : "";
+
     // Start pwMarco lookup in parallel so DPP quizzes & unpurchased tests never stall waiting 20s+
     const marcoPaperPromise = fetchPwMarcoTestPaper({
       batchId,
       testId,
       scheduleId: scheduleId || undefined,
-      mappingId: mappingId || undefined,
+      mappingId: safeMappingId || undefined,
       subjectId: subjectId || undefined,
       cohortId: cohortId || undefined,
     }).catch(() => null);
@@ -3630,47 +3707,310 @@ proxyRouter.all("/test-start", async (req, res) => {
         });
         return;
       }
-      if (marcoPaper?.errorStatus) marcoErrorStatus = marcoPaper.errorStatus;
-      if (marcoPaper?.errorMessage) lastErrorMessage = marcoPaper.errorMessage;
+      if (marcoPaper?.errorStatus) {
+        marcoErrorStatus = marcoPaper.errorStatus;
+        if (marcoPaper.errorStatus === 403) notPurchased = true;
+      }
+      if (marcoPaper?.errorMessage && (!notPurchased || marcoPaper.errorStatus === 403)) {
+        lastErrorMessage = marcoPaper.errorMessage;
+      }
     } catch {
       // fall through to unavailable info
     }
 
-    // Fetch instructions & details so the locked/error screen still displays syllabus & test info
+    // Run instructions/details AND matching DPP PDF lookup in parallel when test start is locked
+    const resolveMatchingDppPdf = async (): Promise<{
+      url: string;
+      title: string;
+      scheduleId: string;
+      homeworkId: string;
+      attachmentId: string;
+    } | null> => {
+      if (!batchId || !subjectId || !topicId) return null;
+      try {
+        const cleanTitle = String(quizTitle || "").trim();
+        const labelPattern =
+          /\b(dpp|assignment|practice\s*sheet|work\s*sheet|worksheet|sheet|exercise|quiz|set|part|test|module)\s*[-:#.]?\s*0*(\d+)\b/i;
+        const targetLabelMatch = cleanTitle.match(labelPattern);
+        const targetType = targetLabelMatch
+          ? targetLabelMatch[1].toLowerCase().replace(/\s+/g, " ")
+          : "";
+        const targetNum = targetLabelMatch ? targetLabelMatch[2] : null;
+
+        const STOP_WORDS = new Set([
+          "mcq",
+          "quiz",
+          "pdf",
+          "of",
+          "the",
+          "and",
+          "for",
+          "with",
+          "only",
+          "extra",
+          "class",
+          "notes",
+          "note",
+          "batch",
+          "jee",
+          "neet",
+          "boards",
+          "board",
+          "foundation",
+          "hindi",
+          "english",
+          "hinglish",
+          "2024",
+          "2025",
+          "2026",
+          "2027",
+          "2028",
+          "lec",
+          "lecture",
+          "by",
+          "sir",
+          "mam",
+          "maam",
+          "in",
+          "to",
+          "on",
+          "at",
+          "a",
+          "an",
+        ]);
+        const tokenize = (s: string): string[] =>
+          String(s || "")
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, " ")
+            .split(/\s+/)
+            .filter((t) => t.length >= 2 && !STOP_WORDS.has(t));
+
+        const targetTokens = new Set(tokenize(cleanTitle));
+        const keyTerms = [
+          "replica",
+          "practice sheet",
+          "assignment",
+          "worksheet",
+          "pyq",
+          "dpp",
+          "exercise",
+          "mind map",
+          "module",
+        ];
+        const targetLower = cleanTitle.toLowerCase();
+
+        const notesCleanPath = `v2/batches/${encodeURIComponent(batchId)}/subject/${encodeURIComponent(subjectId)}/contents`;
+
+        const collectContentPages = async (
+          contentType: "DppNotes" | "notes",
+          maxPages = 3,
+        ): Promise<any[]> => {
+          const all: any[] = [];
+          for (let page = 1; page <= maxPages; page++) {
+            const r = await fetchPwMarcoProxyFallback(
+              notesCleanPath,
+              `?page=${page}&contentType=${contentType}&tag=${encodeURIComponent(topicId)}`,
+            ).catch(() => null);
+            const batch = Array.isArray(r?.body?.data) ? r!.body.data : [];
+            if (batch.length === 0) break;
+            all.push(...batch);
+            if (batch.length < 10) break;
+          }
+          return all;
+        };
+
+        type Candidate = {
+          noteItem: any;
+          hw: any;
+          att: any;
+          source: "DppNotes" | "notes";
+          score: number;
+        };
+
+        const scoreList = (list: any[], source: "DppNotes" | "notes"): Candidate[] => {
+          const out: Candidate[] = [];
+          for (const noteItem of list) {
+            const hws = Array.isArray(noteItem?.homeworkIds) ? noteItem.homeworkIds : [];
+            for (const hw of hws) {
+              const atts = Array.isArray(hw?.attachmentIds) ? hw.attachmentIds : [];
+              for (const att of atts) {
+                const rawLabel = `${String(noteItem?.topic || "")} ${String(hw?.topic || "")} ${String(att?.name || "")}`.trim();
+                const lower = rawLabel.toLowerCase();
+                let score = source === "DppNotes" ? 40 : 0;
+
+                // Exact scheduleId match is the strongest signal
+                if (scheduleId && String(noteItem?._id || "") === String(scheduleId)) {
+                  score += 1000;
+                }
+
+                // Numbered label matching (DPP 08, Assignment 01, Sheet 02, etc.)
+                if (targetNum) {
+                  const sameTypeExact =
+                    targetType &&
+                    new RegExp(
+                      `\\b${targetType.replace(/\s+/g, "\\s*")}\\s*[-:#.]?\\s*0*${targetNum}(?!\\d)`,
+                      "i",
+                    ).test(rawLabel);
+                  const genericExact = new RegExp(
+                    `\\b(?:dpp|assignment|practice\\s*sheet|worksheet|sheet|exercise|quiz|set|part|test|module)\\s*[-:#.]?\\s*0*${targetNum}(?!\\d)`,
+                    "i",
+                  ).test(rawLabel);
+
+                  if (sameTypeExact) {
+                    score += 650;
+                  } else if (genericExact) {
+                    score += 320;
+                  } else if (targetType) {
+                    const candTypeMatch = rawLabel.match(
+                      new RegExp(
+                        `\\b${targetType.replace(/\s+/g, "\\s*")}\\s*[-:#.]?\\s*0*(\\d+)\\b`,
+                        "i",
+                      ),
+                    );
+                    if (candTypeMatch && candTypeMatch[1] !== targetNum) {
+                      score -= 450;
+                    }
+                  }
+                }
+
+                // Special keywords like "replica", "practice sheet", "pyq", "assignment"
+                for (const term of keyTerms) {
+                  if (targetLower.includes(term) && lower.includes(term)) {
+                    score += 140;
+                  }
+                }
+
+                // Token overlap
+                const candTokens = new Set(tokenize(rawLabel));
+                let overlap = 0;
+                for (const tk of targetTokens) {
+                  if (candTokens.has(tk)) overlap++;
+                }
+                score += Math.min(200, overlap * 25);
+
+                // Penalize plain class notes / lecture slides / standalone solutions when matching a quiz
+                if (/\b(class\s*notes|lecture\s*notes|annotated|short\s*notes|handwritten|mind\s*map)\b/i.test(lower) && !/\b(class\s*notes|mind\s*map)\b/i.test(targetLower)) {
+                  score -= 260;
+                }
+                if (/\b(solution|solutions|soln|answer\s*key\s*only)\b/i.test(lower) && !/\bsolution\b/i.test(targetLower)) {
+                  score -= 180;
+                }
+
+                // Ensure it is a PDF (or unspecified extension)
+                const attName = String(att?.name || "").toLowerCase();
+                if (attName && /\.(jpg|jpeg|png|webp|mp4|zip)$/i.test(attName)) {
+                  continue;
+                }
+
+                out.push({ noteItem, hw, att, source, score });
+              }
+            }
+          }
+          return out;
+        };
+
+        const dppItems = await collectContentPages("DppNotes", 3);
+        let candidates = scoreList(dppItems, "DppNotes");
+        candidates.sort((a, b) => b.score - a.score);
+
+        // If DppNotes is empty or has no confident match, also check `notes` (e.g. Replica Practice Sheet / Assignments)
+        if (candidates.length === 0 || candidates[0].score < 300) {
+          const noteItems = await collectContentPages("notes", 3);
+          if (noteItems.length > 0) {
+            const noteCandidates = scoreList(noteItems, "notes");
+            candidates = [...candidates, ...noteCandidates].sort((a, b) => b.score - a.score);
+          }
+        }
+
+        if (candidates.length === 0) return null;
+
+        let chosen = candidates[0];
+        // Guard against returning a conflicting numbered DPP (score < 0)
+        if (chosen.score < 0) return null;
+        // If from `notes` fallback (not DppNotes) and no strong signal matched, skip unrelated lecture notes
+        if (chosen.source === "notes" && chosen.score < 120) return null;
+
+        const chosenNote = chosen.noteItem;
+        const chosenHw = chosen.hw;
+        const chosenAtt = chosen.att;
+
+        const rawKey = typeof chosenAtt.key === "string" ? chosenAtt.key.trim() : "";
+        const rawBase = typeof chosenAtt.baseUrl === "string" ? chosenAtt.baseUrl.trim() : "https://static.pw.live/";
+        let pdfUrl = "";
+        if (rawKey && rawKey !== "null" && rawKey !== "undefined") {
+          pdfUrl = rawKey.startsWith("http")
+            ? rawKey
+            : `${rawBase.replace(/\/+$/, "")}/${rawKey.replace(/^\/+/, "")}`;
+        }
+        if (!pdfUrl) {
+          const resolved = await resolvePdfKey(
+            batchId,
+            subjectId,
+            chosenNote?._id || scheduleId || "",
+            chosenHw?._id || "",
+            chosenAtt._id || "",
+          ).catch(() => null);
+          if (resolved?.fullUrl) pdfUrl = resolved.fullUrl;
+          else if (resolved?.key) {
+            pdfUrl = `${(resolved.baseUrl || "https://static.pw.live/").replace(/\/+$/, "")}/${resolved.key.replace(/^\/+/, "")}`;
+          }
+        }
+        if (!pdfUrl || !/^https?:\/\//i.test(pdfUrl)) return null;
+
+        return {
+          url: pdfUrl,
+          title: String(chosenAtt.name || chosenHw?.topic || quizTitle || "DPP Quiz PDF"),
+          scheduleId: String(chosenNote?._id || scheduleId || ""),
+          homeworkId: String(chosenHw?._id || ""),
+          attachmentId: String(chosenAtt._id || ""),
+        };
+      } catch {
+        return null;
+      }
+    };
+
+    const isDppContext = Boolean(topicId && subjectId && (scheduleId || requestedSource === "BATCH_QUIZ"));
     let details: any = null;
     let instructions: any = null;
     const primaryProxy = backends.find((b) => b.kind === "pw-proxy") || backends[0];
-    if (primaryProxy) {
-      const [detRes, insRes] = await Promise.allSettled([
-        fetchJsonSafe(
-          `${primaryProxy.baseUrl}/v3/test-service/tests/${encodeURIComponent(testId)}/details?batchId=${encodeURIComponent(batchId)}`,
-          primaryProxy.headers(),
-          undefined,
-          5000,
-        ),
-        fetchJsonSafe(
-          `${primaryProxy.baseUrl}/v3/test-service/tests/${encodeURIComponent(testId)}/instructions?batchId=${encodeURIComponent(batchId)}`,
-          primaryProxy.headers(),
-          undefined,
-          5000,
-        ),
-      ]);
-      if (detRes.status === "fulfilled" && detRes.value.status === 200) {
-        details = detRes.value.json?.data || null;
-      }
-      if (insRes.status === "fulfilled" && insRes.value.status === 200) {
-        instructions = insRes.value.json?.data || null;
-      }
+    const [detRes, insRes, dppPdf] = await Promise.all([
+      primaryProxy
+        ? fetchJsonSafe(
+            `${primaryProxy.baseUrl}/v3/test-service/tests/${encodeURIComponent(testId)}/details?batchId=${encodeURIComponent(batchId)}`,
+            primaryProxy.headers(),
+            undefined,
+            4000,
+          ).catch(() => null)
+        : Promise.resolve(null),
+      primaryProxy
+        ? fetchJsonSafe(
+            `${primaryProxy.baseUrl}/v3/test-service/tests/${encodeURIComponent(testId)}/instructions?batchId=${encodeURIComponent(batchId)}`,
+            primaryProxy.headers(),
+            undefined,
+            4000,
+          ).catch(() => null)
+        : Promise.resolve(null),
+      isDppContext ? resolveMatchingDppPdf() : Promise.resolve(null),
+    ]);
+    if (detRes && detRes.status === 200) {
+      details = detRes.json?.data || null;
+    }
+    if (insRes && insRes.status === 200) {
+      instructions = insRes.json?.data || null;
     }
 
-    const isUpstreamTransient = marcoErrorStatus >= 500;
+    const isUpstreamTransient = !notPurchased && marcoErrorStatus >= 500;
+    const finalMessage = notPurchased
+      ? "This DPP quiz requires an authenticated batch account token in Admin Settings to load native JSON questions."
+      : lastErrorMessage;
     applySiteCors(req, res);
     res.status(isUpstreamTransient ? 502 : notPurchased ? 403 : 400).json({
       success: false,
       code: isUpstreamTransient ? "UPSTREAM_502" : notPurchased ? "NOT_PURCHASED" : "TEST_UNAVAILABLE",
-      error: lastErrorMessage,
+      error: finalMessage,
       details,
       instructions,
+      dppPdf,
     });
   } catch (err: any) {
     req.log.error({ err }, "test-start failed");

@@ -88,6 +88,7 @@ function proxyLiveUrl(u: string, sessionCookie?: string): string {
     u.includes("/api/ls/") ||
     u.includes("/api/lm/") ||
     u.includes("/recorded-stream/") ||
+    u.includes("pwgbstudy.ai.studio") ||
     u.includes("streamvideo.co.in");
   if (!needsProxy) return u;
   const proxied = buildVideoProxyUrl(u);

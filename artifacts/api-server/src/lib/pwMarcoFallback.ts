@@ -131,6 +131,7 @@ export async function fetchPwMarcoJson(
     referer?: string;
     timeoutMs?: number;
     max5xxRetries?: number;
+    retryOn403?: boolean;
   },
 ): Promise<{ status: number; data: any; cookie: string }> {
   const base = await getPwMarcoBaseUrl();
@@ -179,7 +180,7 @@ export async function fetchPwMarcoJson(
   };
 
   let result = await runAttempt(false);
-  if (result.status === 401 || result.status === 403) {
+  if (result.status === 401 || (result.status === 403 && options?.retryOn403 !== false)) {
     result = await runAttempt(true);
     return result;
   }
@@ -228,7 +229,11 @@ function buildDppListFromTopicInfo(items: any[], batchSubjectId: string, chapter
     const exList = Array.isArray(item?.exerciseIds) ? item.exerciseIds : [];
     for (let i = 0; i < exList.length; i++) {
       const ex = exList[i];
-      const testId = String(ex?._id || "");
+      const firstContent = Array.isArray(ex?.content) ? ex.content[0] : null;
+      const exDetails = firstContent?.exerciseDetails || ex?.exerciseDetails || null;
+      const testId = String(
+        ex?._id || firstContent?.exerciseId || exDetails?._id || "",
+      );
       if (!testId) continue;
       out.push({
         _id: `${scheduleId}_${testId}`,
@@ -238,11 +243,11 @@ function buildDppListFromTopicInfo(items: any[], batchSubjectId: string, chapter
             _id: testId,
             displayOrder: i + 1,
             name: ex?.name || ex?.title || item?.topic || "DPP Quiz",
-            totalMarks: Number(ex?.totalMarks ?? 0),
-            totalQuestions: Number(ex?.totalQuestions ?? 0),
-            maxDuration: Number(ex?.maxDuration ?? 30),
+            totalMarks: Number(ex?.totalMarks ?? exDetails?.totalMarks ?? 0),
+            totalQuestions: Number(ex?.totalQuestions ?? exDetails?.totalQuestions ?? 0),
+            maxDuration: Number(ex?.maxDuration ?? exDetails?.maxDuration ?? 30),
             createdAt: item?.date || item?.startTime || new Date().toISOString(),
-            isSubjective: Boolean(ex?.isSubjective),
+            isSubjective: Boolean(ex?.isSubjective ?? exDetails?.isSubjective),
           },
           testStudentMapping: {
             _id: ex?.testStudentMappingId || undefined,
@@ -251,9 +256,9 @@ function buildDppListFromTopicInfo(items: any[], batchSubjectId: string, chapter
           isPurchased: true,
           tag: "Start",
           isReattempted: false,
-          isFree: true,
+          isFree: Boolean(item?.isFree ?? false),
           scheduleId,
-          contentId: testId,
+          contentId: String(firstContent?._id || testId),
           batchSubjectId,
           chapterId,
         },
@@ -589,7 +594,7 @@ export async function fetchPwMarcoTestPaper(params: {
   const { batchId, testId, scheduleId, mappingId, subjectId, cohortId } = params;
   const endpoint = scheduleId ? "start-dpp" : "start";
   const qs = new URLSearchParams({ testId, batchId });
-  if (mappingId) qs.set("mappingId", mappingId);
+  if (mappingId && /^[a-f0-9]{24}$/i.test(mappingId)) qs.set("mappingId", mappingId);
   if (subjectId) qs.set("subjectId", subjectId);
   if (cohortId) qs.set("cohortId", cohortId);
   if (scheduleId) {
@@ -603,21 +608,27 @@ export async function fetchPwMarcoTestPaper(params: {
 
   let r = await fetchPwMarcoJson(`/api/tests/${endpoint}?${qs.toString()}`, {
     referer: `https://web.pwmarco.xyz/study/tests/${encodeURIComponent(testId)}`,
-    timeoutMs: 11000,
-    max5xxRetries: 3,
+    timeoutMs: 4500,
+    max5xxRetries: 0,
+    retryOn403: false,
   });
 
   if (r.status !== 200 || !r.data?.success || !r.data?.data) {
     const upstreamMsg = String(
       r.data?.error?.message || r.data?.message || r.data?.error || "",
     ).trim();
+    const isLocked =
+      r.status === 401 ||
+      r.status === 403 ||
+      /locked|not purchased|token/i.test(upstreamMsg);
     return {
-      errorStatus: r.status,
-      errorMessage:
-        upstreamMsg ||
-        (r.status >= 500
-          ? "Upstream test server temporarily returned 502. Please retry."
-          : undefined),
+      errorStatus: isLocked ? 403 : r.status,
+      errorMessage: isLocked
+        ? "This DPP quiz requires an authenticated batch token in Admin Settings to load interactive questions."
+        : upstreamMsg ||
+          (r.status >= 500
+            ? "Upstream test server temporarily timed out. Please retry."
+            : undefined),
     };
   }
 

@@ -186,7 +186,7 @@ function proxyUrl(
   if (u.includes("streamvideo.co.in")) {
     return `${PROXY_BASE}/streamvideo-proxy?url=${encodeURIComponent(u)}`;
   }
-  if (u.includes("cloudfront.net")) {
+  if (u.includes("cloudfront.net") || u.includes("pwgbstudy.ai.studio")) {
     return buildVideoProxyUrl(u);
   }
   const isMarco =

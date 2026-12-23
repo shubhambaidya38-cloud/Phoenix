@@ -8,7 +8,7 @@ import { useWatchHistory, type WatchHistoryItem } from "@/hooks/useWatchHistory"
 import { useSiteConfig } from "@/hooks/useSiteConfig";
 import { useInfinitePracticeSetting } from "@/hooks/useAdmin";
 import { Layout } from "@/components/layout";
-import { LazyImage } from "@/components/lazy-image";
+import { LazyImage, SITE_FAVICON_URL } from "@/components/lazy-image";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { triggerCelebration, ysToast } from "@/lib/ysFeedback";
@@ -112,18 +112,30 @@ function ContinueWatchingStrip({
             <div key={item.scheduleId} className="flex-shrink-0 w-48 sm:w-56 group relative">
               <Link href={watchUrl} className="block">
                 <div className="relative aspect-video rounded-xl overflow-hidden bg-muted mb-1.5 border border-border">
-                  {item.thumbnail ? (
-                    <img
-                      src={item.thumbnail}
-                      alt={item.title}
-                      loading="lazy"
-                      className="w-full h-full object-cover"
-                    />
-                  ) : (
-                    <div className="w-full h-full flex items-center justify-center bg-card">
-                      <Play className="w-7 h-7 text-primary/70" />
-                    </div>
-                  )}
+                  <div className="w-full h-full flex items-center justify-center bg-gradient-to-br from-[#17131d] to-[#09090d]">
+                    {item.thumbnail ? (
+                      <img
+                        src={item.thumbnail}
+                        alt={item.title}
+                        loading="lazy"
+                        className="w-full h-full object-cover"
+                        onError={(e) => {
+                          const img = e.currentTarget;
+                          if (img.dataset.fallbackApplied) return;
+                          img.dataset.fallbackApplied = "1";
+                          img.src = SITE_FAVICON_URL;
+                          img.className = "h-[72%] aspect-square rounded-full object-cover shadow-lg ring-2 ring-white/25";
+                        }}
+                      />
+                    ) : (
+                      <img
+                        src={SITE_FAVICON_URL}
+                        alt={item.title}
+                        loading="lazy"
+                        className="h-[72%] aspect-square rounded-full object-cover shadow-lg ring-2 ring-white/25"
+                      />
+                    )}
+                  </div>
                 </div>
                 <p className="text-xs font-semibold line-clamp-1 group-hover:text-primary">
                   {item.title}
@@ -169,16 +181,13 @@ function BatchCard({
   return (
     <article className="batch" data-testid={`card-batch-${batch._id}`}>
       <Link href={href} className="batch-art" aria-label={`Open ${batch.name}`}>
-        {imgSrc ? (
-          <LazyImage
-            src={imgSrc}
-            alt={batch.name || "Batch"}
-            fallbackText={batch.name || "Batch"}
-            className="w-full h-full object-cover"
-          />
-        ) : (
-          <div className="art-icon">📘</div>
-        )}
+        <LazyImage
+          src={imgSrc || undefined}
+          alt={batch.name || "Batch"}
+          fallbackText={batch.name || "Batch"}
+          className="w-full h-full object-cover"
+          fallbackClassName="ys-favicon-fallback"
+        />
         <span className="batch-tag">{tag}</span>
         <span className="your-study-watermark">YOUR STUDY</span>
       </Link>

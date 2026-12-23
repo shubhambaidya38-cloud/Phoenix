@@ -1,34 +1,57 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { cn } from "@/lib/utils";
+
+export const SITE_FAVICON_URL = "/assets/aistudio/your-study-avatar-512_1__d7922f26.jpg";
 
 interface LazyImageProps extends React.ImgHTMLAttributes<HTMLImageElement> {
   fallbackText?: string;
+  fallbackClassName?: string;
 }
 
-export function LazyImage({ src, alt, className, fallbackText, onError, ...props }: LazyImageProps) {
+export function LazyImage({
+  src,
+  alt,
+  className,
+  fallbackText: _fallbackText,
+  fallbackClassName,
+  onError,
+  onLoad,
+  ...props
+}: LazyImageProps) {
   const [loaded, setLoaded] = useState(false);
-  const [errored, setErrored] = useState(false);
+  const [errored, setErrored] = useState(!src);
 
-  const fallbackSrc = `https://placehold.co/600x400/1a1a1a/00ffff?text=${encodeURIComponent(fallbackText || alt || "")}`;
+  useEffect(() => {
+    setErrored(!src);
+    setLoaded(false);
+  }, [src]);
+
+  const showFallback = errored || !src;
 
   return (
     <>
-      {!loaded && !errored && (
+      {!loaded && !showFallback && (
         <div className={cn("absolute inset-0 bg-muted animate-pulse", className)} />
       )}
       <img
-        src={errored ? fallbackSrc : src}
+        src={showFallback ? SITE_FAVICON_URL : src}
         alt={alt}
         loading="lazy"
-        onLoad={() => setLoaded(true)}
-        onError={() => {
-          setErrored(true);
+        onLoad={(e) => {
           setLoaded(true);
+          onLoad?.(e);
+        }}
+        onError={(e) => {
+          if (!showFallback) {
+            setErrored(true);
+            setLoaded(true);
+          }
+          onError?.(e);
         }}
         className={cn(
           "transition-opacity duration-500",
-          loaded ? "opacity-100" : "opacity-0",
-          className
+          loaded || showFallback ? "opacity-100" : "opacity-0",
+          showFallback ? (fallbackClassName || className) : className,
         )}
         {...props}
       />
