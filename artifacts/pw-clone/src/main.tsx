@@ -2,9 +2,8 @@ import { createRoot } from "react-dom/client";
 import App from "./App";
 import "./index.css";
 import { AppErrorBoundary } from "./components/app-error-boundary";
-import { initDevToolsProtection } from "./lib/devtoolsProtection";
 
-// Mount React immediately — never block on devtools detection
+// Mount React immediately
 createRoot(document.getElementById("root")!).render(
   <AppErrorBoundary>
     <App />
@@ -25,6 +24,3 @@ if ("serviceWorker" in navigator) {
     }
   });
 }
-
-// Activate F12, Inspect, right-click, and Eruda/vConsole protection
-initDevToolsProtection();
