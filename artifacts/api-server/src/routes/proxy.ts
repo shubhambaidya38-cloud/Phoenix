@@ -3155,6 +3155,8 @@ let pwSecureAuthDeadUntil = 0;
 
 function isPwSecureAuthRoute(cleanPath: string): boolean {
   return (
+    cleanPath.includes("/details") ||
+    cleanPath.includes("/announcement") ||
     cleanPath.includes("/topics") ||
     cleanPath.includes("/contents") ||
     cleanPath.includes("/todays-schedule") ||

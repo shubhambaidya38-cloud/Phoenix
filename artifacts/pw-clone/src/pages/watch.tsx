@@ -1,8 +1,9 @@
 import { useEffect, useState, useRef } from "react";
 import { DrmPlayer, DrmPlayerRef } from "@/components/DrmPlayer";
+import { AlternativeVideoPlayer } from "@/components/AlternativeVideoPlayer";
 import { useScheduleDetails, getPdfUrl, isValidPdfUrl, resolvePdfUrl, useSlides } from "@/hooks/usePWApi";
 import { addStudyXp } from "@/hooks/useStudyXp";
-import { X } from "lucide-react";
+import { X, Repeat2 } from "lucide-react";
 
 export default function Watch() {
   const [params, setParams] = useState({
@@ -15,7 +16,26 @@ export default function Watch() {
   });
   const [showSlides, setShowSlides] = useState(false);
   const [resolvedAttUrls, setResolvedAttUrls] = useState<Record<string, string>>({});
+  const [playerMode, setPlayerMode] = useState<"primary" | "alt">(() => {
+    if (typeof window === "undefined") return "primary";
+    const sp = new URLSearchParams(window.location.search);
+    if (sp.get("player") === "alt") return "alt";
+    try {
+      return localStorage.getItem("ys_player_mode") === "alt" ? "alt" : "primary";
+    } catch {
+      return "primary";
+    }
+  });
   const playerRef = useRef<DrmPlayerRef>(null);
+
+  const switchPlayerMode = (mode: "primary" | "alt") => {
+    setPlayerMode(mode);
+    try {
+      localStorage.setItem("ys_player_mode", mode);
+    } catch {
+      // ignore storage errors
+    }
+  };
 
   useEffect(() => {
     // Parse URL params
@@ -157,20 +177,45 @@ export default function Watch() {
   return (
     <div className="fixed inset-0 w-full h-[100dvh] bg-black flex overflow-hidden min-h-0 select-none">
       <div className="flex-1 relative h-full min-w-0 bg-black">
-        <DrmPlayer
-          ref={playerRef}
-          batchId={params.batchId}
-          subjectId={params.subjectId || resolvedSubjectId}
-          childId={params.videoId}
-          title={title}
-          poster={poster}
-          videoType={params.videoType}
-          topicId={params.topicId}
-          attachments={attachments}
-          slides={slides}
-          onOpenSlides={() => setShowSlides(true)}
-          onBack={handleGoBack}
-        />
+        {playerMode === "alt" ? (
+          <AlternativeVideoPlayer
+            batchId={params.batchId}
+            subjectId={params.subjectId || resolvedSubjectId}
+            childId={params.videoId}
+            title={title}
+            poster={poster}
+            videoType={params.videoType}
+            topicId={params.topicId}
+            onBack={handleGoBack}
+            onSwitchToPrimary={() => switchPlayerMode("primary")}
+          />
+        ) : (
+          <>
+            <DrmPlayer
+              ref={playerRef}
+              batchId={params.batchId}
+              subjectId={params.subjectId || resolvedSubjectId}
+              childId={params.videoId}
+              title={title}
+              poster={poster}
+              videoType={params.videoType}
+              topicId={params.topicId}
+              attachments={attachments}
+              slides={slides}
+              onOpenSlides={() => setShowSlides(true)}
+              onBack={handleGoBack}
+            />
+            <button
+              type="button"
+              onClick={() => switchPlayerMode("alt")}
+              title="Switch to Alternative Player"
+              className="fixed top-3 right-16 z-40 flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-black/65 hover:bg-black/85 border border-white/15 text-white text-xs font-medium backdrop-blur-md transition-colors cursor-pointer"
+            >
+              <Repeat2 className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Alt Player</span>
+            </button>
+          </>
+        )}
       </div>
 
       {/* ── Slides Drawer ──────────────────────────────────────── */}

@@ -392,6 +392,8 @@ export function useTopics(batchId: string, subjectId: string, page: number) {
     enabled: !!batchId && !!subjectId,
     staleTime: MIN * 15,
     gcTime: MIN * 60,
+    retry: 2,
+    retryDelay: (attempt) => Math.min(800 * 2 ** attempt, 3500),
   });
 }
 
@@ -406,8 +408,8 @@ export function useTopicContents(
     queryKey: ["topicContents", batchId, subjectId, topicId, contentType, page],
     queryFn: async () => {
       const url = `${API_BASE}/v2/batches/${batchId}/subject/${subjectId}/contents?page=${page}&contentType=${contentType}&tag=${topicId}`;
-      const res = await fetch(url);
-      if (!res.ok) throw new Error(`Failed to fetch ${contentType}`);
+      const res = await fetch(url, { signal: AbortSignal.timeout(22_000) });
+      if (!res.ok) throw new Error(`Failed to fetch ${contentType} (${res.status})`);
       const json = await res.json();
       return {
         ...json,
@@ -417,6 +419,8 @@ export function useTopicContents(
     enabled: !!batchId && !!subjectId && !!topicId,
     staleTime: MIN * 15,
     gcTime: MIN * 60,
+    retry: 2,
+    retryDelay: (attempt) => Math.min(1000 * 2 ** attempt, 4000),
   });
 }
 

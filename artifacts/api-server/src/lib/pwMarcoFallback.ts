@@ -152,7 +152,7 @@ export async function fetchPwMarcoJson(
     const init: RequestInit = {
       method: options?.method || "GET",
       headers,
-      signal: AbortSignal.timeout(options?.timeoutMs ?? 9000),
+      signal: AbortSignal.timeout(options?.timeoutMs ?? 6500),
     };
     if (options?.body !== undefined) {
       headers["Content-Type"] = "application/json";
@@ -185,10 +185,10 @@ export async function fetchPwMarcoJson(
     return result;
   }
 
-  const maxRetries = options?.max5xxRetries ?? 2;
-  const delays = [200, 450, 800];
+  const maxRetries = options?.max5xxRetries ?? 1;
+  const delays = [250, 500];
   for (let i = 0; i < maxRetries && result.status >= 500; i++) {
-    await new Promise((r) => setTimeout(r, delays[i] ?? 500));
+    await new Promise((r) => setTimeout(r, delays[i] ?? 400));
     result = await runAttempt(i === maxRetries - 1);
   }
   return result;
@@ -280,6 +280,38 @@ export async function fetchPwMarcoProxyFallback(
   }
 
   try {
+    // 0a. Batch Details & Subjects: v3/batches/:batchId/details
+    const detailsMatch = cleanPath.match(/^v\d+\/batches\/([^/]+)\/details\/?$/i);
+    if (detailsMatch) {
+      const batchId = detailsMatch[1];
+      const r = await fetchPwMarcoJson(
+        `/api/BatchInfo?BatchId=${encodeURIComponent(batchId)}&Type=details`,
+      );
+      if (r.status === 200 && r.data?.data && typeof r.data.data === "object") {
+        const body = { success: true, data: r.data.data };
+        setProxyCache(cacheKey, 200, body, 120_000);
+        return { status: 200, body };
+      }
+    }
+
+    // 0b. Batch Announcements: v1/batches/:batchId/announcement
+    const annMatch = cleanPath.match(/^v\d+\/batches\/([^/]+)\/announcement\/?$/i);
+    if (annMatch) {
+      const batchId = annMatch[1];
+      const page = sp.get("page") || "1";
+      const r = await fetchPwMarcoJson(
+        `/api/BatchInfo?BatchId=${encodeURIComponent(batchId)}&Type=announcement&page=${encodeURIComponent(page)}`,
+      );
+      if (r.status === 200 && Array.isArray(r.data?.data)) {
+        const body = { success: true, data: r.data.data };
+        setProxyCache(cacheKey, 200, body, 60_000);
+        return { status: 200, body };
+      }
+      if (r.status === 200 || r.status === 404) {
+        return { status: 200, body: { success: true, data: [] } };
+      }
+    }
+
     // 1. Subject Topics / Chapters: v2/batches/:batchId/subject/:subjectId/topics
     const topicsMatch = cleanPath.match(/^v\d+\/batches\/([^/]+)\/subject\/([^/]+)\/topics$/i);
     if (topicsMatch) {
