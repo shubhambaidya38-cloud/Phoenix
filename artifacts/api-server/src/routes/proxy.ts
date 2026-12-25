@@ -1073,9 +1073,87 @@ async function resolveFastStreamCandidates(params: {
         })()
       : null;
 
-  // Try configured own PW tokens + pwgbstudy.ai.studio first (so dead 403 mirrors never win the race)
-  if (!preferredSource || preferredSource === "pwgbstudy" || preferredSource === "own-token") {
-    const primaryChecks: Promise<FastCandidate>[] = [resolvePwGbStudy()];
+  // Priority Racer 1: web.pwmarco.xyz /api/lecture-stream (main stream source)
+  const resolvePwMarcoLectureStream = async (): Promise<FastCandidate> => {
+    const qs = new URLSearchParams({
+      batchId: batchId || "",
+      subjectId: effectiveSubjectId || "",
+      childId: lectureId,
+      title: title || "Lecture",
+    });
+    const attemptFetch = (timeoutMs = 11_000) =>
+      fetchPwMarcoJson(`/api/lecture-stream?${qs.toString()}`, {
+        referer: `${base}/watch?batchId=${encodeURIComponent(batchId || "")}`,
+        timeoutMs,
+        max5xxRetries: 1,
+      });
+    let r = await attemptFetch(11_000).catch(() => null);
+    let inner = r?.data?.data ?? r?.data;
+    let rawSrc =
+      inner?.url ||
+      inner?.mpd_url ||
+      inner?.m3u8_url ||
+      inner?.hls_url ||
+      inner?.videoUrl ||
+      r?.data?.src ||
+      "";
+    if (!rawSrc || typeof rawSrc !== "string") {
+      await getPwMarcoGuestCookie(true).catch(() => "");
+      r = await attemptFetch(6_000).catch(() => null);
+      inner = r?.data?.data ?? r?.data;
+      rawSrc =
+        inner?.url ||
+        inner?.mpd_url ||
+        inner?.m3u8_url ||
+        inner?.hls_url ||
+        inner?.videoUrl ||
+        r?.data?.src ||
+        "";
+    }
+    if (!r || !rawSrc || typeof rawSrc !== "string") {
+      throw new Error("lecture-stream empty");
+    }
+    if (r.cookie) latestPwMarcoCookie = r.cookie;
+    const fullSrc = rawSrc.startsWith("http")
+      ? rawSrc
+      : `${base}${rawSrc.startsWith("/") ? "" : "/"}${rawSrc}`;
+    const isDash =
+      String(inner?.video_container || inner?.videoContainer || inner?.format || "").toLowerCase() === "dash" ||
+      fullSrc.toLowerCase().includes(".mpd");
+    let clearKeys: Record<string, string> | null = inner?.clearKeys || r.data?.clearKeys || null;
+    if (clearKeys && Object.keys(clearKeys).length > 0) {
+      rememberClearKeys(lectureId, clearKeys);
+    } else if (isDash) {
+      const known = getKnownClearKeys(lectureId);
+      if (known) {
+        clearKeys = known;
+      } else {
+        throw new Error("lecture-stream DASH missing clearKeys");
+      }
+    }
+    const sigExp = normalizeEpochMs(inner?.signatureExpireAt ?? inner?.expiresAt ?? r.data?.expiresAt);
+    const sigRef = normalizeEpochMs(inner?.signatureRefreshAt ?? inner?.refreshAt ?? r.data?.refreshAt);
+    const now = Date.now();
+    return {
+      url: fullSrc,
+      clearKeys,
+      format: isDash ? "dash" : "hls",
+      title: inner?.topic || inner?.title || title || "Lecture",
+      source: "pwmarco-lecture-stream",
+      sourceId: inner?.sourceId || null,
+      expiresAt: sigExp,
+      expiresInMs: sigExp ? Math.max(0, sigExp - now) : null,
+      refreshInMs: sigRef ? Math.max(15_000, sigRef - now) : null,
+      signatureExpireAt: sigExp,
+      signatureRefreshAt: sigRef,
+      serverNow: normalizeEpochMs(inner?.serverNow) ?? null,
+      sessionCookie: r.cookie || latestPwMarcoCookie,
+    };
+  };
+
+  // Run web.pwmarco.xyz (+ own-token if configured) as the main player source first
+  if (!preferredSource || preferredSource === "pwmarco-lecture-stream" || preferredSource === "own-token") {
+    const primaryChecks: Promise<FastCandidate>[] = [resolvePwMarcoLectureStream()];
     if (ownTokenPromise) primaryChecks.push(ownTokenPromise);
     try {
       const primaryWinner = await Promise.any(primaryChecks);
@@ -1087,94 +1165,31 @@ async function resolveFastStreamCandidates(params: {
       });
       return primaryWinner;
     } catch {
-      // Fall through to remaining legacy resolvers if both own-token and pwgbstudy fail
+      // Fall through to pwgbstudy + remaining fallback resolvers
+    }
+  } else if (preferredSource === "pwgbstudy") {
+    try {
+      const gbWinner = await resolvePwGbStudy();
+      const nowDone = Date.now();
+      FAST_STREAM_CACHE.set(cacheKey, {
+        result: gbWinner,
+        cachedAt: nowDone,
+        expiresAt: nowDone + 5 * 60_000,
+      });
+      return gbWinner;
+    } catch {
+      // Fall through to racers
     }
   }
 
-  if (ownTokenPromise && preferredSource && preferredSource !== "pwgbstudy" && preferredSource !== "own-token") {
+  if (ownTokenPromise && preferredSource && preferredSource !== "pwmarco-lecture-stream" && preferredSource !== "own-token") {
     racers.push(ownTokenPromise);
   }
-
-  // Racer 2: web.pwmarco.xyz /api/lecture-stream with guest session cookie (~1.2s–5s)
-  racers.push(
-    (async () => {
-      const qs = new URLSearchParams({
-        batchId: batchId || "",
-        subjectId: effectiveSubjectId || "",
-        childId: lectureId,
-        title: title || "Lecture",
-      });
-      const attemptFetch = (timeoutMs = 5500) =>
-        fetchPwMarcoJson(`/api/lecture-stream?${qs.toString()}`, {
-          referer: `${base}/watch?batchId=${encodeURIComponent(batchId || "")}`,
-          timeoutMs,
-          max5xxRetries: 1,
-        });
-      let r = await attemptFetch(5500).catch(() => null);
-      let inner = r?.data?.data ?? r?.data;
-      let rawSrc =
-        inner?.url ||
-        inner?.mpd_url ||
-        inner?.m3u8_url ||
-        inner?.hls_url ||
-        inner?.videoUrl ||
-        r?.data?.src ||
-        "";
-      if (!rawSrc || typeof rawSrc !== "string") {
-        // Retry once with refreshed cookie on transient empty/5xx response
-        await getPwMarcoGuestCookie(true).catch(() => "");
-        r = await attemptFetch(4500).catch(() => null);
-        inner = r?.data?.data ?? r?.data;
-        rawSrc =
-          inner?.url ||
-          inner?.mpd_url ||
-          inner?.m3u8_url ||
-          inner?.hls_url ||
-          inner?.videoUrl ||
-          r?.data?.src ||
-          "";
-      }
-      if (!r || !rawSrc || typeof rawSrc !== "string") {
-        throw new Error("lecture-stream empty");
-      }
-      if (r.cookie) latestPwMarcoCookie = r.cookie;
-      const fullSrc = rawSrc.startsWith("http")
-        ? rawSrc
-        : `${base}${rawSrc.startsWith("/") ? "" : "/"}${rawSrc}`;
-      const isDash =
-        String(inner?.video_container || inner?.videoContainer || inner?.format || "").toLowerCase() === "dash" ||
-        fullSrc.toLowerCase().includes(".mpd");
-      let clearKeys: Record<string, string> | null = inner?.clearKeys || r.data?.clearKeys || null;
-      if (clearKeys && Object.keys(clearKeys).length > 0) {
-        rememberClearKeys(lectureId, clearKeys);
-      } else if (isDash) {
-        const known = getKnownClearKeys(lectureId);
-        if (known) {
-          clearKeys = known;
-        } else {
-          throw new Error("lecture-stream DASH missing clearKeys");
-        }
-      }
-      const sigExp = normalizeEpochMs(inner?.signatureExpireAt ?? inner?.expiresAt ?? r.data?.expiresAt);
-      const sigRef = normalizeEpochMs(inner?.signatureRefreshAt ?? inner?.refreshAt ?? r.data?.refreshAt);
-      const now = Date.now();
-      return {
-        url: fullSrc,
-        clearKeys,
-        format: isDash ? "dash" : "hls",
-        title: inner?.topic || inner?.title || title || "Lecture",
-        source: "pwmarco-lecture-stream",
-        sourceId: inner?.sourceId || null,
-        expiresAt: sigExp,
-        expiresInMs: sigExp ? Math.max(0, sigExp - now) : null,
-        refreshInMs: sigRef ? Math.max(15_000, sigRef - now) : null,
-        signatureExpireAt: sigExp,
-        signatureRefreshAt: sigRef,
-        serverNow: normalizeEpochMs(inner?.serverNow) ?? null,
-        sessionCookie: r.cookie || latestPwMarcoCookie,
-      };
-    })(),
-  );
+  if (preferredSource && preferredSource !== "pwmarco-lecture-stream" && preferredSource !== "own-token") {
+    racers.push(resolvePwMarcoLectureStream());
+  }
+  // Fallback Racer: pwgbstudy.ai.studio dynamic HLS stream
+  racers.push(resolvePwGbStudy());
 
   // Racer 3: Dynamic Stream Resolvers (peedablu / custom admin APIs, 6.5s timeout)
   if (batchId && lectureId) {

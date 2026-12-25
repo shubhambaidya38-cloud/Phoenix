@@ -1343,7 +1343,13 @@ export const DrmPlayer = forwardRef<DrmPlayerRef, DrmPlayerProps>(({
                   pwMarcoOrigin: live?.pwMarcoOrigin ?? pwMarcoOrigin,
                 };
                 let finalUrl = unwrapVideoProxyUrl(reqUrl);
-                if (finalUrl.includes("pwgbstudy.ai.studio")) {
+                if (
+                  finalUrl.includes("pwgbstudy.ai.studio") ||
+                  finalUrl.includes("pwmarco") ||
+                  finalUrl.includes("/api/lm/") ||
+                  finalUrl.includes("/api/ls/") ||
+                  finalUrl.includes("/recorded-stream/")
+                ) {
                   xhr.open("GET", proxyUrl(finalUrl, liveOpts), true);
                   return;
                 }
